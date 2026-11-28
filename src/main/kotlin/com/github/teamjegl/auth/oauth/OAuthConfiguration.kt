@@ -1,0 +1,229 @@
+package com.github.teamjegl.auth.oauth
+
+import com.github.teamjegl.auth.account.AccountLogin
+import com.nimbusds.jose.JWSAlgorithm
+import com.nimbusds.jose.jwk.JWKSet
+import com.nimbusds.jose.jwk.KeyUse
+import com.nimbusds.jose.jwk.RSAKey
+import com.nimbusds.jose.jwk.source.ImmutableJWKSet
+import com.nimbusds.jose.jwk.source.JWKSource
+import com.nimbusds.jose.proc.SecurityContext
+import org.springframework.boot.context.properties.ConfigurationProperties
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Configuration
+import org.springframework.core.annotation.Order
+import org.springframework.http.HttpMethod
+import org.springframework.http.MediaType
+import org.springframework.security.config.Customizer.withDefaults
+import org.springframework.security.config.annotation.web.builders.HttpSecurity
+import org.springframework.security.oauth2.core.AuthorizationGrantType
+import org.springframework.security.oauth2.core.ClientAuthenticationMethod
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException
+import org.springframework.security.oauth2.core.OAuth2ErrorCodes
+import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm
+import org.springframework.security.oauth2.jwt.Jwt
+import org.springframework.security.oauth2.jwt.JwtDecoder
+import org.springframework.security.oauth2.jwt.JwtValidators
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
+import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationProvider
+import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
+import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings
+import org.springframework.security.oauth2.server.authorization.settings.ClientSettings
+import org.springframework.security.oauth2.server.authorization.settings.TokenSettings
+import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext
+import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
+import org.springframework.security.web.SecurityFilterChain
+import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
+import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.Duration
+import java.util.UUID
+
+@ConfigurationProperties("auth.oauth")
+data class OAuthPolicy(val issuer: URI, val signingJwk: Path, val clients: List<Client>) {
+    data class Client(
+        val id: String,
+        val jwksUri: URI,
+        val redirectUri: URI?,
+        val userScopes: Set<String> = emptySet(),
+        val serviceScopes: Set<String> = emptySet(),
+    )
+}
+
+@Configuration(proxyBeanMethods = false)
+class OAuthConfiguration {
+    @Bean
+    @Order(1)
+    fun authorizationServer(http: HttpSecurity, rotation: RefreshRotation): SecurityFilterChain {
+        http.oauth2AuthorizationServer { server ->
+            http.securityMatcher(server.endpointsMatcher)
+            server.oidc { oidc -> oidc.providerConfigurationEndpoint { endpoint ->
+                endpoint.providerConfigurationCustomizer {
+                    it.tokenEndpointAuthenticationMethods { methods ->
+                        methods.retainAll(setOf(ClientAuthenticationMethod.PRIVATE_KEY_JWT.value))
+                    }.claim("backchannel_logout_supported", false)
+                }
+            } }.tokenEndpoint { endpoint ->
+                endpoint.authenticationProviders { providers ->
+                    providers.replaceAll { if (it is OAuth2RefreshTokenAuthenticationProvider) rotation.wrap(it) else it }
+                }
+            }
+        }.authorizeHttpRequests { it.anyRequest().authenticated() }
+            .exceptionHandling {
+                it.defaultAuthenticationEntryPointFor(
+                    LoginUrlAuthenticationEntryPoint("/login"),
+                    MediaTypeRequestMatcher(MediaType.TEXT_HTML),
+                )
+            }.oauth2ResourceServer { it.jwt(withDefaults()) }
+        return http.build()
+    }
+
+    @Bean
+    @Order(2)
+    fun accountsApi(http: HttpSecurity): SecurityFilterChain {
+        val endpoints = arrayOf("/api/v1/accounts", "/api/v1/email-verifications")
+        return http.securityMatcher("/api/**")
+            .authorizeHttpRequests {
+                it.requestMatchers(HttpMethod.POST, *endpoints).access { principal, _ ->
+                    val token = (principal.get() as? JwtAuthenticationToken)?.token
+                    org.springframework.security.authorization.AuthorizationDecision(token.canRegister())
+                }.anyRequest().denyAll()
+            }.csrf { it.disable() }
+            .sessionManagement { it.sessionCreationPolicy(org.springframework.security.config.http.SessionCreationPolicy.STATELESS) }
+            .oauth2ResourceServer { it.jwt(withDefaults()) }
+            .build()
+    }
+
+    private fun Jwt?.canRegister(): Boolean =
+        this != null && subject == "web-bff" && getClaimAsString("client_id") == "web-bff" &&
+            "auth-service" in audience && !hasClaim("roles") &&
+            getClaimAsString("scope").orEmpty().split(' ').contains("auth.account:register")
+
+    @Bean
+    @Order(3)
+    fun login(http: HttpSecurity, provider: AccountLogin): SecurityFilterChain =
+        http.authenticationProvider(provider)
+            .authorizeHttpRequests { it.requestMatchers("/login", "/error").permitAll().anyRequest().denyAll() }
+            .formLogin(withDefaults())
+            .build()
+
+    @Bean
+    fun authorizationServerSettings(policy: OAuthPolicy): AuthorizationServerSettings {
+        require(policy.issuer.scheme == "https" && policy.issuer.host != null && !policy.issuer.toString().endsWith("/"))
+        return AuthorizationServerSettings.builder().issuer(policy.issuer.toString()).build()
+    }
+
+    @Bean
+    fun registeredClients(policy: OAuthPolicy): InMemoryRegisteredClientRepository =
+        InMemoryRegisteredClientRepository(policy.clients.map(::registeredClient))
+
+    private fun registeredClient(client: OAuthPolicy.Client): RegisteredClient {
+        require(client.jwksUri.isAbsolute)
+        require(client.userScopes.all { it in userAudiences || it in oidcScopes })
+        require(client.serviceScopes.all { it in serviceScopes[client.id].orEmpty() })
+        require(client.redirectUri == null || client.id == "web-bff")
+        require(client.redirectUri == null || client.userScopes.any { it in userAudiences })
+        val builder =
+            RegisteredClient.withId(client.id)
+                .clientId(client.id)
+                .clientAuthenticationMethod(ClientAuthenticationMethod.PRIVATE_KEY_JWT)
+                .clientSettings(
+                    ClientSettings.builder()
+                        .jwkSetUrl(client.jwksUri.toString())
+                        .tokenEndpointAuthenticationSigningAlgorithm(SignatureAlgorithm.RS256)
+                        .requireProofKey(client.redirectUri != null)
+                        .build(),
+                ).tokenSettings(
+                    TokenSettings.builder()
+                        .accessTokenTimeToLive(Duration.ofMinutes(15))
+                        .refreshTokenTimeToLive(Duration.ofDays(30))
+                        .reuseRefreshTokens(false)
+                        .build(),
+                )
+        if (client.redirectUri != null) {
+            builder.redirectUri(client.redirectUri.toString())
+                .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+                .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
+        }
+        if (client.serviceScopes.isNotEmpty()) builder.authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
+        return builder.scopes { it.addAll(client.userScopes + client.serviceScopes) }.build()
+    }
+
+    @Bean
+    fun signingKey(policy: OAuthPolicy): RSAKey {
+        val key = RSAKey.parse(Files.readString(policy.signingJwk))
+        require(key.isPrivate && key.size() >= 2048 && !key.keyID.isNullOrBlank())
+        require(key.algorithm == JWSAlgorithm.RS256 && key.keyUse == KeyUse.SIGNATURE)
+        return key
+    }
+
+    @Bean
+    fun jwkSource(key: RSAKey): JWKSource<SecurityContext> = ImmutableJWKSet(JWKSet(key))
+
+    @Bean
+    fun jwtDecoder(key: RSAKey, policy: OAuthPolicy): JwtDecoder =
+        NimbusJwtDecoder.withPublicKey(key.toRSAPublicKey()).signatureAlgorithm(SignatureAlgorithm.RS256).build().apply {
+            setJwtValidator(JwtValidators.createDefaultWithIssuer(policy.issuer.toString()))
+        }
+
+    @Bean
+    fun tokenClaims(): OAuth2TokenCustomizer<JwtEncodingContext> =
+        OAuth2TokenCustomizer { context ->
+            if (context.tokenType == OAuth2TokenType.ACCESS_TOKEN) customizeAccessToken(context)
+        }
+
+    private fun customizeAccessToken(context: JwtEncodingContext) {
+        val client = context.registeredClient.clientId
+        val service = context.authorizationGrantType == AuthorizationGrantType.CLIENT_CREDENTIALS
+        val scopes = context.authorizedScopes
+        val mapping = if (service) serviceScopes[client].orEmpty() else userAudiences
+        if (scopes.any { it !in mapping && (service || it !in oidcScopes) }) {
+            throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
+        }
+        val audience = scopes.mapNotNull(mapping::get).distinct().sorted()
+        if (audience.isEmpty()) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
+        context.jwsHeader.type("at+jwt")
+        val claims = context.claims
+        claims.audience(audience).id(UUID.randomUUID().toString())
+            .claim("client_id", client).claim("scope", scopes.sorted().joinToString(" "))
+        if (!service) {
+            val principal = context.getPrincipal<org.springframework.security.core.Authentication>()
+            val details = principal.details as Map<*, *>
+            claims.subject(principal.name)
+                .claim("roles", principal.authorities.map { it.authority.removePrefix("ROLE_") })
+                .claim("auth_time", (details.getValue("auth_time") as Number).toLong())
+                .claim("amr", listOf("pwd"))
+                .claim("sid", details.getValue("sid"))
+        } else {
+            claims.subject(client)
+        }
+    }
+
+    companion object {
+        private val oidcScopes = setOf("openid", "profile", "email", "offline_access")
+        private val userAudiences =
+            mapOf(
+                "auth.account:read" to "auth-service",
+                "auth.session:manage" to "auth-service",
+                "user.profile:read" to "user-service",
+                "user.profile:write" to "user-service",
+                "challenge.participation:read" to "challenge-service",
+                "challenge.participation:write" to "challenge-service",
+                "reward:read" to "reward-service",
+                "badge.award:read" to "badge-service",
+                "notification:read" to "notification-service",
+                "notification:write" to "notification-service",
+            )
+        private val serviceScopes =
+            mapOf(
+                "web-bff" to mapOf("auth.account:register" to "auth-service"),
+                "svc-auth-service" to mapOf("notification.email:send" to "notification-service"),
+                "svc-notification-service" to mapOf("auth.account.contact:read" to "auth-service"),
+            )
+    }
+}
