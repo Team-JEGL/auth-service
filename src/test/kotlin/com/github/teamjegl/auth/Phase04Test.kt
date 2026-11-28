@@ -229,6 +229,7 @@ class Phase04Test {
             post("/oauth2/token")
                 .contentType("application/x-www-form-urlencoded")
                 .param("grant_type", grant)
+                .param("client_id", "web-bff")
                 .param("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
                 .param("client_assertion", assertion())
         parameters.forEach { (name, value) -> request.param(name, value) }
