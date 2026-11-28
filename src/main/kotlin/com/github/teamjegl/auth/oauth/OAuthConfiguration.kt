@@ -45,7 +45,11 @@ import java.time.Duration
 import java.util.UUID
 
 @ConfigurationProperties("auth.oauth")
-data class OAuthPolicy(val issuer: URI, val signingJwk: Path, val clients: List<Client>) {
+data class OAuthPolicy(
+    val issuer: URI,
+    val signingJwk: Path,
+    val clients: List<Client>,
+) {
     data class Client(
         val id: String,
         val jwksUri: URI,
@@ -56,24 +60,33 @@ data class OAuthPolicy(val issuer: URI, val signingJwk: Path, val clients: List<
 }
 
 @Configuration(proxyBeanMethods = false)
+@Suppress("TooManyFunctions")
 class OAuthConfiguration {
     @Bean
     @Order(1)
-    fun authorizationServer(http: HttpSecurity, rotation: RefreshRotation): SecurityFilterChain {
-        http.oauth2AuthorizationServer { server ->
-            http.securityMatcher(server.endpointsMatcher)
-            server.oidc { oidc -> oidc.providerConfigurationEndpoint { endpoint ->
-                endpoint.providerConfigurationCustomizer {
-                    it.tokenEndpointAuthenticationMethods { methods ->
-                        methods.retainAll(setOf(ClientAuthenticationMethod.PRIVATE_KEY_JWT.value))
-                    }.claim("backchannel_logout_supported", false)
-                }
-            } }.tokenEndpoint { endpoint ->
-                endpoint.authenticationProviders { providers ->
-                    providers.replaceAll { if (it is OAuth2RefreshTokenAuthenticationProvider) rotation.wrap(it) else it }
-                }
-            }
-        }.authorizeHttpRequests { it.anyRequest().authenticated() }
+    fun authorizationServer(
+        http: HttpSecurity,
+        rotation: RefreshRotation,
+    ): SecurityFilterChain {
+        http
+            .oauth2AuthorizationServer { server ->
+                http.securityMatcher(server.endpointsMatcher)
+                server
+                    .oidc { oidc ->
+                        oidc.providerConfigurationEndpoint { endpoint ->
+                            endpoint.providerConfigurationCustomizer {
+                                it
+                                    .tokenEndpointAuthenticationMethods { methods ->
+                                        methods.retainAll(setOf(ClientAuthenticationMethod.PRIVATE_KEY_JWT.value))
+                                    }.claim("backchannel_logout_supported", false)
+                            }
+                        }
+                    }.tokenEndpoint { endpoint ->
+                        endpoint.authenticationProviders { providers ->
+                            providers.replaceAll { if (it is OAuth2RefreshTokenAuthenticationProvider) rotation.wrap(it) else it }
+                        }
+                    }
+            }.authorizeHttpRequests { it.anyRequest().authenticated() }
             .exceptionHandling {
                 it.defaultAuthenticationEntryPointFor(
                     LoginUrlAuthenticationEntryPoint("/login"),
@@ -85,18 +98,22 @@ class OAuthConfiguration {
 
     @Bean
     @Order(2)
-    fun accountsApi(http: HttpSecurity): SecurityFilterChain {
-        return http.securityMatcher("/api/**")
+    fun accountsApi(http: HttpSecurity): SecurityFilterChain =
+        http
+            .securityMatcher("/api/**")
             .authorizeHttpRequests {
-                it.requestMatchers(HttpMethod.POST, "/api/v1/accounts", "/api/v1/email-verifications").access { principal, _ ->
-                    val token = (principal.get() as? JwtAuthenticationToken)?.token
-                    org.springframework.security.authorization.AuthorizationDecision(token.canRegister())
-                }.anyRequest().denyAll()
+                it
+                    .requestMatchers(HttpMethod.POST, "/api/v1/accounts", "/api/v1/email-verifications")
+                    .access { principal, _ ->
+                        val token = (principal.get() as? JwtAuthenticationToken)?.token
+                        org.springframework.security.authorization
+                            .AuthorizationDecision(token.canRegister())
+                    }.anyRequest()
+                    .denyAll()
             }.csrf { it.disable() }
             .sessionManagement { it.sessionCreationPolicy(org.springframework.security.config.http.SessionCreationPolicy.STATELESS) }
             .oauth2ResourceServer { it.jwt(withDefaults()) }
             .build()
-    }
 
     private fun Jwt?.canRegister(): Boolean =
         this != null && subject == "web-bff" && getClaimAsString("client_id") == "web-bff" &&
@@ -105,10 +122,19 @@ class OAuthConfiguration {
 
     @Bean
     @Order(3)
-    fun login(http: HttpSecurity, provider: AccountLogin): SecurityFilterChain =
-        http.authenticationProvider(provider)
-            .authorizeHttpRequests { it.requestMatchers("/login", "/error").permitAll().anyRequest().denyAll() }
-            .formLogin(withDefaults())
+    fun login(
+        http: HttpSecurity,
+        provider: AccountLogin,
+    ): SecurityFilterChain =
+        http
+            .authenticationProvider(provider)
+            .authorizeHttpRequests {
+                it
+                    .requestMatchers("/login", "/error")
+                    .permitAll()
+                    .anyRequest()
+                    .denyAll()
+            }.formLogin(withDefaults())
             .build()
 
     @Bean
@@ -128,24 +154,28 @@ class OAuthConfiguration {
         require(client.redirectUri == null || client.id == "web-bff")
         require(client.redirectUri == null || client.userScopes.any { it in userAudiences })
         val builder =
-            RegisteredClient.withId(client.id)
+            RegisteredClient
+                .withId(client.id)
                 .clientId(client.id)
                 .clientAuthenticationMethod(ClientAuthenticationMethod.PRIVATE_KEY_JWT)
                 .clientSettings(
-                    ClientSettings.builder()
+                    ClientSettings
+                        .builder()
                         .jwkSetUrl(client.jwksUri.toString())
                         .tokenEndpointAuthenticationSigningAlgorithm(SignatureAlgorithm.RS256)
                         .requireProofKey(client.redirectUri != null)
                         .build(),
                 ).tokenSettings(
-                    TokenSettings.builder()
+                    TokenSettings
+                        .builder()
                         .accessTokenTimeToLive(Duration.ofMinutes(15))
                         .refreshTokenTimeToLive(Duration.ofDays(30))
                         .reuseRefreshTokens(false)
                         .build(),
                 )
         if (client.redirectUri != null) {
-            builder.redirectUri(client.redirectUri.toString())
+            builder
+                .redirectUri(client.redirectUri.toString())
                 .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
                 .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
         }
@@ -165,7 +195,10 @@ class OAuthConfiguration {
     fun jwkSource(key: RSAKey): JWKSource<SecurityContext> = ImmutableJWKSet(JWKSet(key))
 
     @Bean
-    fun jwtDecoder(key: RSAKey, policy: OAuthPolicy): JwtDecoder =
+    fun jwtDecoder(
+        key: RSAKey,
+        policy: OAuthPolicy,
+    ): JwtDecoder =
         NimbusJwtDecoder.withPublicKey(key.toRSAPublicKey()).signatureAlgorithm(SignatureAlgorithm.RS256).build().apply {
             setJwtValidator(JwtValidators.createDefaultWithIssuer(policy.issuer.toString()))
         }
@@ -187,12 +220,16 @@ class OAuthConfiguration {
         val audience = scopes.mapNotNull(mapping::get).distinct().sorted()
         if (audience.isEmpty()) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
         val claims = context.claims
-        claims.audience(audience).id(UUID.randomUUID().toString())
-            .claim("client_id", client).claim("scope", scopes.sorted().joinToString(" "))
+        claims
+            .audience(audience)
+            .id(UUID.randomUUID().toString())
+            .claim("client_id", client)
+            .claim("scope", scopes.sorted().joinToString(" "))
         if (!service) {
             val principal = requireNotNull(context.getPrincipal<org.springframework.security.core.Authentication>())
             val details = principal.details as Map<*, *>
-            claims.subject(principal.name)
+            claims
+                .subject(principal.name)
                 .claim("roles", principal.authorities.mapNotNull { it.authority?.removePrefix("ROLE_") })
                 .claim("auth_time", (details["auth_time"] as Number).toLong())
                 .claim("amr", listOf("pwd"))

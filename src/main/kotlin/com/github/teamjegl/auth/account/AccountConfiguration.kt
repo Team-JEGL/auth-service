@@ -39,17 +39,34 @@ class AccountConfiguration {
     fun passwordEncoder(): PasswordEncoder = Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8()
 
     @Bean
-    fun accounts(store: AccountStore, encoder: PasswordEncoder, email: VerificationEmail, clock: Clock, policy: AccountPolicy) =
-        Accounts(store, { requireNotNull(encoder.encode(it)) }, email, clock, policy.minimumPasswordLength, policy.verificationLifetime)
+    fun accounts(
+        store: AccountStore,
+        encoder: PasswordEncoder,
+        email: VerificationEmail,
+        clock: Clock,
+        policy: AccountPolicy,
+    ) = Accounts(store, { requireNotNull(encoder.encode(it)) }, email, clock, policy.minimumPasswordLength, policy.verificationLifetime)
 
     @Bean
     fun verificationEmail(policy: AccountPolicy): VerificationEmail {
         val http = HttpClient.newBuilder().connectTimeout(policy.notificationTimeout).build()
         val factory = JdkClientHttpRequestFactory(http).apply { setReadTimeout(policy.notificationTimeout) }
-        val client = RestClient.builder().baseUrl(policy.notificationUrl.toString()).requestFactory(factory).build()
+        val client =
+            RestClient
+                .builder()
+                .baseUrl(policy.notificationUrl.toString())
+                .requestFactory(factory)
+                .build()
         return VerificationEmail { recipient, token ->
-            val actionUrl = UriComponentsBuilder.fromUri(policy.verificationPage).queryParam("token", token).build().toUriString()
-            client.post().uri("/api/v1/emails")
+            val actionUrl =
+                UriComponentsBuilder
+                    .fromUri(policy.verificationPage)
+                    .queryParam("token", token)
+                    .build()
+                    .toUriString()
+            client
+                .post()
+                .uri("/api/v1/emails")
                 .header("Idempotency-Key", UUID.randomUUID().toString())
                 .body(
                     mapOf(
@@ -58,7 +75,8 @@ class AccountConfiguration {
                         "locale" to "ko-KR",
                         "variables" to mapOf("actionUrl" to actionUrl),
                     ),
-                ).retrieve().toBodilessEntity()
+                ).retrieve()
+                .toBodilessEntity()
         }
     }
 }

@@ -10,6 +10,7 @@ import org.springframework.scheduling.annotation.EnableScheduling
 @EnableScheduling
 class AuthApplication
 
+@Suppress("SpreadOperator")
 fun main(args: Array<String>) {
     runApplication<AuthApplication>(*args)
 }

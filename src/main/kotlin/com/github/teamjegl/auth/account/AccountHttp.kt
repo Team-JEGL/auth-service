@@ -17,22 +17,32 @@ import org.springframework.web.bind.annotation.RestController
 import java.net.URI
 
 @RestController
-class AccountHttp(private val accounts: Accounts, private val transaction: TransactionTemplate) {
+class AccountHttp(
+    private val accounts: Accounts,
+    private val transaction: TransactionTemplate,
+) {
     @PostMapping("/api/v1/accounts")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    fun register(@Valid @RequestBody request: Registration): Map<String, String> {
+    fun register(
+        @Valid @RequestBody request: Registration,
+    ): Map<String, String> {
         transaction.executeWithoutResult { accounts.register(request.email, request.password) }
         return mapOf("status" to "VERIFICATION_PENDING")
     }
 
     @PostMapping("/api/v1/email-verifications")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    fun verify(@Valid @RequestBody request: Verification) {
+    fun verify(
+        @Valid @RequestBody request: Verification,
+    ) {
         if (!accounts.verify(request.token)) throw InvalidVerification()
     }
 
     @ExceptionHandler(InvalidVerification::class, MethodArgumentNotValidException::class, IllegalArgumentException::class)
-    fun badRequest(error: Exception, request: HttpServletRequest): ProblemDetail {
+    fun badRequest(
+        error: Exception,
+        request: HttpServletRequest,
+    ): ProblemDetail {
         val code = if (error is InvalidVerification) "AUTH_VERIFICATION_TOKEN_INVALID" else "VALIDATION_FAILED"
         return ProblemDetail.forStatus(HttpStatus.BAD_REQUEST).apply {
             type = URI.create("urn:team-jegl:problem:" + code.lowercase().replace('_', '-'))
@@ -46,7 +56,9 @@ class AccountHttp(private val accounts: Accounts, private val transaction: Trans
         @field:NotBlank @field:Size(max = 128) val password: String,
     )
 
-    class Verification(@field:NotBlank @field:Size(max = 128) val token: String)
+    class Verification(
+        @field:NotBlank @field:Size(max = 128) val token: String,
+    )
 
     class InvalidVerification : RuntimeException()
 }

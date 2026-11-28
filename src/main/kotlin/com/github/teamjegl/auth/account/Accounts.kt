@@ -18,11 +18,17 @@ interface AccountStore {
         expires: Instant,
     ): Boolean
 
-    fun activate(digest: String, at: Instant): Boolean
+    fun activate(
+        digest: String,
+        at: Instant,
+    ): Boolean
 }
 
 fun interface VerificationEmail {
-    fun send(email: String, token: String)
+    fun send(
+        email: String,
+        token: String,
+    )
 }
 
 class Accounts(
@@ -33,7 +39,10 @@ class Accounts(
     private val minimumPasswordLength: Int,
     private val verificationLifetime: Duration,
 ) {
-    fun register(email: String, password: String) {
+    fun register(
+        email: String,
+        password: String,
+    ) {
         require(password.length in minimumPasswordLength..128)
         val now = clock.instant()
         val token = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes))
@@ -46,12 +55,14 @@ class Accounts(
     fun verify(token: String): Boolean = token.length in 1..128 && store.activate(digest(token), clock.instant())
 
     companion object {
+        private const val VERSION_7_BITS = 0x7000L
+        private const val VARIANT_RANDOM_MASK = 0x3fff_ffff_ffff_ffffL
         private val random = SecureRandom()
 
         internal fun uuidV7(now: Instant): UUID =
             UUID(
-                (now.toEpochMilli() shl 16) or 0x7000L or random.nextInt(4096).toLong(),
-                (random.nextLong() and 0x3fff_ffff_ffff_ffffL) or Long.MIN_VALUE,
+                (now.toEpochMilli() shl 16) or VERSION_7_BITS or random.nextInt(4096).toLong(),
+                (random.nextLong() and VARIANT_RANDOM_MASK) or Long.MIN_VALUE,
             )
 
         internal fun digest(value: String): String =

@@ -23,7 +23,10 @@ class AccountsTest {
                     expires: Instant,
                 ) = error("unexpected registration")
 
-                override fun activate(digest: String, at: Instant): Boolean {
+                override fun activate(
+                    digest: String,
+                    at: Instant,
+                ): Boolean {
                     submittedDigest = digest
                     assertThat(at).isEqualTo(now)
                     return true

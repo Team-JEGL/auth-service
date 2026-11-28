@@ -34,12 +34,13 @@ class AuthorizationPersistence {
                 transaction.executeWithoutResult {
                     delegate.save(authorization)
                     val token = authorization.refreshToken?.token ?: return@executeWithoutResult
-                    jdbc.sql(
-                        """
-                        insert into refresh_history (digest, family, client_id, expires_at)
-                        values (:digest, :family, :client, :expires) on conflict (digest) do nothing
-                        """.trimIndent(),
-                    ).param("digest", Accounts.digest(token.tokenValue))
+                    jdbc
+                        .sql(
+                            """
+                            insert into refresh_history (digest, family, client_id, expires_at)
+                            values (:digest, :family, :client, :expires) on conflict (digest) do nothing
+                            """.trimIndent(),
+                        ).param("digest", Accounts.digest(token.tokenValue))
                         .param("family", authorization.id)
                         .param("client", authorization.registeredClientId)
                         .param("expires", requireNotNull(token.expiresAt).atOffset(ZoneOffset.UTC))
@@ -80,19 +81,20 @@ class RefreshRotation(
         delegate: AuthenticationProvider,
     ): Authentication? {
         val family =
-            jdbc.sql(
-                """
-                select family from refresh_history
-                where digest = :digest and client_id = :client
-                """.trimIndent(),
-            ).param("digest", Accounts.digest(grant.refreshToken))
+            jdbc
+                .sql(
+                    """
+                    select authz.id from refresh_history history
+                    join oauth2_authorization authz on authz.id = history.family
+                    where history.digest = :digest and history.client_id = :client
+                    for update of authz
+                    """.trimIndent(),
+                ).param("digest", Accounts.digest(grant.refreshToken))
                 .param("client", clientId)
-                .query(String::class.java).optional().orElse(null) ?: return null
+                .query(String::class.java)
+                .optional()
+                .orElse(null) ?: return null
 
-        val exists =
-            jdbc.sql("select id from oauth2_authorization where id = :family for update")
-                .param("family", family).query(String::class.java).optional().isPresent
-        if (!exists) return null
         val current = authorizations.findById(family) ?: return null
         if (current.refreshToken?.token?.tokenValue != grant.refreshToken) {
             authorizations.remove(current)

@@ -31,9 +31,13 @@ class AccountLogin(
             ?: throw BadCredentialsException("Invalid credentials")
     }
 
-    private fun login(email: String, password: String): Authentication? {
+    private fun login(
+        email: String,
+        password: String,
+    ): Authentication? {
         val account =
-            jdbc.sql("select id, password_hash, activated_at, failures, locked_until from accounts where email = :email for update")
+            jdbc
+                .sql("select id, password_hash, activated_at, failures, locked_until from accounts where email = :email for update")
                 .param("email", email)
                 .query { row, _ ->
                     LoginRecord(
@@ -43,7 +47,8 @@ class AccountLogin(
                         row.getInt("failures"),
                         row.getObject("locked_until", OffsetDateTime::class.java),
                     )
-                }.optional().orElse(null)
+                }.optional()
+                .orElse(null)
         val now = clock.instant().atOffset(ZoneOffset.UTC)
         if (account?.lockedUntil?.isAfter(now) == true) return null
         if (!encoder.matches(password, account?.hash ?: dummyHash) || account?.active != true) {
@@ -55,14 +60,24 @@ class AccountLogin(
             return null
         }
         updateAttempts(account.id, 0, null)
-        val principal = User.withUsername(account.id.toString()).password("").roles("USER").build()
+        val principal =
+            User
+                .withUsername(account.id.toString())
+                .password("")
+                .roles("USER")
+                .build()
         return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.authorities).apply {
             details = mapOf("auth_time" to now.toEpochSecond())
         }
     }
 
-    private fun updateAttempts(id: UUID, failures: Int, lock: OffsetDateTime?) {
-        jdbc.sql("update accounts set failures = :failures, locked_until = :lock where id = :id")
+    private fun updateAttempts(
+        id: UUID,
+        failures: Int,
+        lock: OffsetDateTime?,
+    ) {
+        jdbc
+            .sql("update accounts set failures = :failures, locked_until = :lock where id = :id")
             .param("id", id)
             .param("failures", failures)
             .param("lock", lock, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)

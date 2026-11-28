@@ -28,12 +28,7 @@ jobs:
           distribution: temurin
           java-version: '25'
       - name: Build, test and verify coverage
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./gradlew --no-daemon ktlintFormat || true
-          git diff -- src | gzip -n | base64 -w 4000 | sed 's/^/KT_FORMAT_PATCH /'
-          ./gradlew --no-daemon --continue build
+        run: ./gradlew --no-daemon --continue build
 
   secrets:
     name: Secret scan

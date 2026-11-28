@@ -56,19 +56,35 @@ class Phase04Test {
 
     @BeforeEach
     fun setup() {
-        mvc = MockMvcBuilders.webAppContextSetup(context).apply<org.springframework.test.web.servlet.setup.DefaultMockMvcBuilder>(
-            springSecurity(),
-        ).build()
+        mvc =
+            MockMvcBuilders
+                .webAppContextSetup(context)
+                .apply<org.springframework.test.web.servlet.setup.DefaultMockMvcBuilder>(
+                    springSecurity(),
+                ).build()
     }
 
     @Test
     fun `discovery and JWKS advertise the public signing key`() {
-        val discovery = json.readTree(mvc.perform(get("/.well-known/openid-configuration")).andReturn().response.contentAsString)
+        val discovery =
+            json.readTree(
+                mvc
+                    .perform(get("/.well-known/openid-configuration"))
+                    .andReturn()
+                    .response.contentAsString,
+            )
         assertThat(discovery.get("issuer").asText()).isEqualTo(ISSUER)
-        assertThat(discovery.get("token_endpoint_auth_methods_supported").map { it.asText() })
-            .containsExactly("private_key_jwt")
-        assertThat(discovery.get("code_challenge_methods_supported").map { it.asText() }).contains("S256")
-        val jwks = json.readTree(mvc.perform(get("/oauth2/jwks")).andReturn().response.contentAsString)
+        val methods = discovery.get("token_endpoint_auth_methods_supported")
+        assertThat(methods.size()).isEqualTo(1)
+        assertThat(methods.get(0).asText()).isEqualTo("private_key_jwt")
+        assertThat(discovery.get("code_challenge_methods_supported").get(0).asText()).isEqualTo("S256")
+        val jwks =
+            json.readTree(
+                mvc
+                    .perform(get("/oauth2/jwks"))
+                    .andReturn()
+                    .response.contentAsString,
+            )
         val key = jwks.get("keys").get(0)
         assertThat(key.get("kid").asText()).isEqualTo("phase04-signing")
         assertThat(key.get("alg").asText()).isEqualTo("RS256")
@@ -84,7 +100,12 @@ class Phase04Test {
         val message = json.readTree(requireNotNull(mail.poll(5, TimeUnit.SECONDS)))
         assertThat(message.get("recipient").asText()).isEqualTo(email)
         val action = message.get("variables").get("actionUrl").asText()
-        val verification = UriComponentsBuilder.fromUriString(action).build().queryParams.getFirst("token")
+        val verification =
+            UriComponentsBuilder
+                .fromUriString(action)
+                .build()
+                .queryParams
+                .getFirst("token")
         val request = """{"token":"$verification"}"""
         assertThat(accountPost("/api/v1/email-verifications", request, access)).isEqualTo(204)
         assertThat(accountPost("/api/v1/email-verifications", request, access)).isEqualTo(400)
@@ -153,24 +174,38 @@ class Phase04Test {
 
     private fun login(email: String): Pair<Boolean, MockHttpSession> {
         val result =
-            mvc.perform(post("/login").with(csrf()).param("username", email).param("password", PASSWORD))
+            mvc
+                .perform(post("/login").with(csrf()).param("username", email).param("password", PASSWORD))
                 .andReturn()
         return (result.response.redirectedUrl != "/login?error") to (result.request.getSession() as MockHttpSession)
     }
 
     private fun issueCode(session: MockHttpSession): String {
         val challenge =
-            Base64.getUrlEncoder().withoutPadding()
+            Base64
+                .getUrlEncoder()
+                .withoutPadding()
                 .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()))
         val result =
-            mvc.perform(
-                get("/oauth2/authorize").session(session)
-                    .param("response_type", "code").param("client_id", "web-bff").param("redirect_uri", REDIRECT)
-                    .param("scope", "openid auth.account:read user.profile:read").param("state", UUID.randomUUID().toString())
-                    .param("code_challenge", challenge).param("code_challenge_method", "S256"),
-            ).andReturn().response
+            mvc
+                .perform(
+                    get("/oauth2/authorize")
+                        .session(session)
+                        .param("response_type", "code")
+                        .param("client_id", "web-bff")
+                        .param("redirect_uri", REDIRECT)
+                        .param("scope", "openid auth.account:read user.profile:read")
+                        .param("state", UUID.randomUUID().toString())
+                        .param("code_challenge", challenge)
+                        .param("code_challenge_method", "S256"),
+                ).andReturn()
+                .response
         return requireNotNull(
-            UriComponentsBuilder.fromUriString(requireNotNull(result.redirectedUrl)).build().queryParams.getFirst("code"),
+            UriComponentsBuilder
+                .fromUriString(requireNotNull(result.redirectedUrl))
+                .build()
+                .queryParams
+                .getFirst("code"),
         )
     }
 
@@ -186,9 +221,14 @@ class Phase04Test {
 
     private fun refresh(token: String) = tokenRequest("refresh_token", mapOf("refresh_token" to token))
 
-    private fun tokenRequest(grant: String, parameters: Map<String, String>): Pair<Int, String> {
+    private fun tokenRequest(
+        grant: String,
+        parameters: Map<String, String>,
+    ): Pair<Int, String> {
         val request =
-            post("/oauth2/token").contentType("application/x-www-form-urlencoded").param("grant_type", grant)
+            post("/oauth2/token")
+                .contentType("application/x-www-form-urlencoded")
+                .param("grant_type", grant)
                 .param("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
                 .param("client_assertion", assertion())
         parameters.forEach { (name, value) -> request.param(name, value) }
@@ -199,17 +239,30 @@ class Phase04Test {
     private fun assertion(): String {
         val now = Instant.now()
         val claims =
-            JWTClaimsSet.Builder().issuer("web-bff").subject("web-bff").audience("$ISSUER/oauth2/token")
-                .issueTime(Date.from(now)).expirationTime(Date.from(now.plusSeconds(60)))
-                .jwtID(UUID.randomUUID().toString()).build()
-        return SignedJWT(JWSHeader.Builder(JWSAlgorithm.RS256).keyID(clientKey.keyID).build(), claims).apply {
-            sign(RSASSASigner(clientKey))
-        }.serialize()
+            JWTClaimsSet
+                .Builder()
+                .issuer("web-bff")
+                .subject("web-bff")
+                .audience("$ISSUER/oauth2/token")
+                .issueTime(Date.from(now))
+                .expirationTime(Date.from(now.plusSeconds(60)))
+                .jwtID(UUID.randomUUID().toString())
+                .build()
+        return SignedJWT(JWSHeader.Builder(JWSAlgorithm.RS256).keyID(clientKey.keyID).build(), claims)
+            .apply {
+                sign(RSASSASigner(clientKey))
+            }.serialize()
     }
 
-    private fun accountPost(path: String, body: String, token: String): Int =
-        mvc.perform(post(path).header("Authorization", "Bearer $token").contentType("application/json").content(body))
-            .andReturn().response.status
+    private fun accountPost(
+        path: String,
+        body: String,
+        token: String,
+    ): Int =
+        mvc
+            .perform(post(path).header("Authorization", "Bearer $token").contentType("application/json").content(body))
+            .andReturn()
+            .response.status
 
     private fun activationEvent(): String {
         val configuration =
@@ -239,7 +292,10 @@ class Phase04Test {
         private const val REDIRECT = "https://bff.example.test/oauth/callback"
         private const val PASSWORD = "phase04 test password"
         private val verifier = "K".repeat(43)
-        private val signingKey = RSAKeyGenerator(2048).keyID("phase04-signing").keyUse(KeyUse.SIGNATURE).algorithm(JWSAlgorithm.RS256).generate()
+        private val signingKey =
+            RSAKeyGenerator(
+                2048,
+            ).keyID("phase04-signing").keyUse(KeyUse.SIGNATURE).algorithm(JWSAlgorithm.RS256).generate()
         private val clientKey = RSAKeyGenerator(2048).keyID("phase04-client").generate()
         private val keyFile = Files.createTempFile("auth-test-", ".jwk").apply { Files.writeString(this, signingKey.toJSONString()) }
         private val postgres = PostgreSQLContainer(DockerImageName.parse("postgres:17-alpine"))
