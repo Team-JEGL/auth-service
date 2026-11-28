@@ -26,7 +26,7 @@ data class AccountPolicy(
 ) {
     init {
         require(minimumPasswordLength in 1..128 && maximumFailures > 0)
-        require(List.of(verificationLifetime, lockDuration, notificationTimeout).all { it > Duration.ZERO })
+        require(listOf(verificationLifetime, lockDuration, notificationTimeout).all { it > Duration.ZERO })
     }
 }
 
@@ -40,7 +40,7 @@ class AccountConfiguration {
 
     @Bean
     fun accounts(store: AccountStore, encoder: PasswordEncoder, email: VerificationEmail, clock: Clock, policy: AccountPolicy) =
-        Accounts(store, encoder::encode, email, clock, policy.minimumPasswordLength, policy.verificationLifetime)
+        Accounts(store, { requireNotNull(encoder.encode(it)) }, email, clock, policy.minimumPasswordLength, policy.verificationLifetime)
 
     @Bean
     fun verificationEmail(policy: AccountPolicy): VerificationEmail {

@@ -86,10 +86,9 @@ class OAuthConfiguration {
     @Bean
     @Order(2)
     fun accountsApi(http: HttpSecurity): SecurityFilterChain {
-        val endpoints = arrayOf("/api/v1/accounts", "/api/v1/email-verifications")
         return http.securityMatcher("/api/**")
             .authorizeHttpRequests {
-                it.requestMatchers(HttpMethod.POST, *endpoints).access { principal, _ ->
+                it.requestMatchers(HttpMethod.POST, "/api/v1/accounts", "/api/v1/email-verifications").access { principal, _ ->
                     val token = (principal.get() as? JwtAuthenticationToken)?.token
                     org.springframework.security.authorization.AuthorizationDecision(token.canRegister())
                 }.anyRequest().denyAll()
@@ -101,7 +100,7 @@ class OAuthConfiguration {
 
     private fun Jwt?.canRegister(): Boolean =
         this != null && subject == "web-bff" && getClaimAsString("client_id") == "web-bff" &&
-            "auth-service" in audience && !hasClaim("roles") &&
+            "auth-service" in audience.orEmpty() && !hasClaim("roles") &&
             getClaimAsString("scope").orEmpty().split(' ').contains("auth.account:register")
 
     @Bean
@@ -187,18 +186,17 @@ class OAuthConfiguration {
         }
         val audience = scopes.mapNotNull(mapping::get).distinct().sorted()
         if (audience.isEmpty()) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
-        context.jwsHeader.type("at+jwt")
         val claims = context.claims
         claims.audience(audience).id(UUID.randomUUID().toString())
             .claim("client_id", client).claim("scope", scopes.sorted().joinToString(" "))
         if (!service) {
-            val principal = context.getPrincipal<org.springframework.security.core.Authentication>()
+            val principal = requireNotNull(context.getPrincipal<org.springframework.security.core.Authentication>())
             val details = principal.details as Map<*, *>
             claims.subject(principal.name)
-                .claim("roles", principal.authorities.map { it.authority.removePrefix("ROLE_") })
-                .claim("auth_time", (details.getValue("auth_time") as Number).toLong())
+                .claim("roles", principal.authorities.mapNotNull { it.authority?.removePrefix("ROLE_") })
+                .claim("auth_time", (details["auth_time"] as Number).toLong())
                 .claim("amr", listOf("pwd"))
-                .claim("sid", details.getValue("sid"))
+                .claim("sid", requireNotNull(context.authorization).id)
         } else {
             claims.subject(client)
         }

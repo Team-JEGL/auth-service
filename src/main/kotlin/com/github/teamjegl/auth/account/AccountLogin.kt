@@ -57,7 +57,7 @@ class AccountLogin(
         updateAttempts(account.id, 0, null)
         val principal = User.withUsername(account.id.toString()).password("").roles("USER").build()
         return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.authorities).apply {
-            details = mapOf("auth_time" to now.toEpochSecond(), "sid" to UUID.randomUUID().toString())
+            details = mapOf("auth_time" to now.toEpochSecond())
         }
     }
 

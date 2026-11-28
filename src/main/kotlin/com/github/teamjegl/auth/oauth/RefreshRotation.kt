@@ -17,7 +17,6 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.transaction.support.TransactionTemplate
-import java.time.Clock
 import java.time.ZoneOffset
 
 @Configuration(proxyBeanMethods = false)
@@ -55,15 +54,13 @@ class AuthorizationPersistence {
         jdbc: JdbcClient,
         transaction: TransactionTemplate,
         authorizations: OAuth2AuthorizationService,
-        clock: Clock,
-    ) = RefreshRotation(jdbc, transaction, authorizations, clock)
+    ) = RefreshRotation(jdbc, transaction, authorizations)
 }
 
 class RefreshRotation(
     private val jdbc: JdbcClient,
     private val transaction: TransactionTemplate,
     private val authorizations: OAuth2AuthorizationService,
-    private val clock: Clock,
 ) {
     fun wrap(delegate: AuthenticationProvider): AuthenticationProvider =
         object : AuthenticationProvider by delegate {
@@ -86,11 +83,10 @@ class RefreshRotation(
             jdbc.sql(
                 """
                 select family from refresh_history
-                where digest = :digest and client_id = :client and expires_at > :now
+                where digest = :digest and client_id = :client
                 """.trimIndent(),
             ).param("digest", Accounts.digest(grant.refreshToken))
                 .param("client", clientId)
-                .param("now", clock.instant().atOffset(ZoneOffset.UTC))
                 .query(String::class.java).optional().orElse(null) ?: return null
 
         val exists =

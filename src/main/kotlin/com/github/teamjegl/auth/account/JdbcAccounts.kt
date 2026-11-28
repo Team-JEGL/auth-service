@@ -19,7 +19,11 @@ class JdbcAccounts(private val jdbc: JdbcClient) : AccountStore {
         jdbc.sql(
             """
             insert into accounts (id, email, password_hash, verification_digest, verification_expires)
-            values (:id, :email, :password, :digest, :expires) on conflict (email) do nothing
+            values (:id, :email, :password, :digest, :expires)
+            on conflict (email) do update set password_hash = excluded.password_hash,
+                verification_digest = excluded.verification_digest, verification_expires = excluded.verification_expires,
+                failures = 0, locked_until = null
+            where accounts.activated_at is null and accounts.verification_expires <= current_timestamp
             """.trimIndent(),
         ).param("id", id)
             .param("email", email)

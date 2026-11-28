@@ -64,7 +64,7 @@ class Phase04Test {
     @Test
     fun `discovery and JWKS advertise the public signing key`() {
         val discovery = json.readTree(mvc.perform(get("/.well-known/openid-configuration")).andReturn().response.contentAsString)
-        assertThat(discovery.get("issuer").asText()).isEqualTo(issuer)
+        assertThat(discovery.get("issuer").asText()).isEqualTo(ISSUER)
         assertThat(discovery.get("token_endpoint_auth_methods_supported").map { it.asText() })
             .containsExactly("private_key_jwt")
         assertThat(discovery.get("code_challenge_methods_supported").map { it.asText() }).contains("S256")
@@ -79,7 +79,7 @@ class Phase04Test {
     fun `activation publishes once and code flow issues and invalidates a rotated family`() {
         val access = serviceToken()
         val email = "phase04-${UUID.randomUUID()}@example.test"
-        assertThat(accountPost("/api/v1/accounts", """{"email":"$email","password":"$password"}""", access)).isEqualTo(202)
+        assertThat(accountPost("/api/v1/accounts", """{"email":"$email","password":"$PASSWORD"}""", access)).isEqualTo(202)
         assertThat(login(email).first).isFalse()
         val message = json.readTree(requireNotNull(mail.poll(5, TimeUnit.SECONDS)))
         assertThat(message.get("recipient").asText()).isEqualTo(email)
@@ -143,7 +143,7 @@ class Phase04Test {
         assertThat(jwt.header.algorithm).isEqualTo(JWSAlgorithm.RS256)
         assertThat(jwt.header.keyID).isEqualTo("phase04-signing")
         assertThat(jwt.verify(RSASSAVerifier(signingKey.toRSAPublicKey()))).isTrue()
-        assertThat(jwt.jwtClaimsSet.issuer).isEqualTo(issuer)
+        assertThat(jwt.jwtClaimsSet.issuer).isEqualTo(ISSUER)
         assertThat(jwt.jwtClaimsSet.jwtid).isNotBlank()
         assertThat(jwt.jwtClaimsSet.getStringClaim("client_id")).isEqualTo("web-bff")
         assertThat(Duration.between(jwt.jwtClaimsSet.issueTime.toInstant(), jwt.jwtClaimsSet.expirationTime.toInstant()))
@@ -153,7 +153,7 @@ class Phase04Test {
 
     private fun login(email: String): Pair<Boolean, MockHttpSession> {
         val result =
-            mvc.perform(post("/login").with(csrf()).param("username", email).param("password", password))
+            mvc.perform(post("/login").with(csrf()).param("username", email).param("password", PASSWORD))
                 .andReturn()
         return (result.response.redirectedUrl != "/login?error") to (result.request.getSession() as MockHttpSession)
     }
@@ -165,7 +165,7 @@ class Phase04Test {
         val result =
             mvc.perform(
                 get("/oauth2/authorize").session(session)
-                    .param("response_type", "code").param("client_id", "web-bff").param("redirect_uri", redirect)
+                    .param("response_type", "code").param("client_id", "web-bff").param("redirect_uri", REDIRECT)
                     .param("scope", "openid auth.account:read user.profile:read").param("state", UUID.randomUUID().toString())
                     .param("code_challenge", challenge).param("code_challenge_method", "S256"),
             ).andReturn().response
@@ -178,7 +178,7 @@ class Phase04Test {
         val response =
             tokenRequest(
                 "authorization_code",
-                mapOf("code" to code, "redirect_uri" to redirect, "code_verifier" to verifier),
+                mapOf("code" to code, "redirect_uri" to REDIRECT, "code_verifier" to verifier),
             )
         assertThat(response.first).isEqualTo(200)
         return json.readTree(response.second)
@@ -199,7 +199,7 @@ class Phase04Test {
     private fun assertion(): String {
         val now = Instant.now()
         val claims =
-            JWTClaimsSet.Builder().issuer("web-bff").subject("web-bff").audience("$issuer/oauth2/token")
+            JWTClaimsSet.Builder().issuer("web-bff").subject("web-bff").audience("$ISSUER/oauth2/token")
                 .issueTime(Date.from(now)).expirationTime(Date.from(now.plusSeconds(60)))
                 .jwtID(UUID.randomUUID().toString()).build()
         return SignedJWT(JWSHeader.Builder(JWSAlgorithm.RS256).keyID(clientKey.keyID).build(), claims).apply {
@@ -235,9 +235,9 @@ class Phase04Test {
     }
 
     companion object {
-        private const val issuer = "https://auth.example.test"
-        private const val redirect = "https://bff.example.test/oauth/callback"
-        private const val password = "phase04 test password"
+        private const val ISSUER = "https://auth.example.test"
+        private const val REDIRECT = "https://bff.example.test/oauth/callback"
+        private const val PASSWORD = "phase04 test password"
         private val verifier = "K".repeat(43)
         private val signingKey = RSAKeyGenerator(2048).keyID("phase04-signing").keyUse(KeyUse.SIGNATURE).algorithm(JWSAlgorithm.RS256).generate()
         private val clientKey = RSAKeyGenerator(2048).keyID("phase04-client").generate()
@@ -274,11 +274,11 @@ class Phase04Test {
                 "spring.datasource.username" to postgres.username,
                 "spring.datasource.password" to postgres.password,
                 "spring.kafka.bootstrap-servers" to kafka.bootstrapServers,
-                "auth.oauth.issuer" to issuer,
+                "auth.oauth.issuer" to ISSUER,
                 "auth.oauth.signing-jwk" to keyFile.toString(),
                 "auth.oauth.clients[0].id" to "web-bff",
                 "auth.oauth.clients[0].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
-                "auth.oauth.clients[0].redirect-uri" to redirect,
+                "auth.oauth.clients[0].redirect-uri" to REDIRECT,
                 "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,user.profile:read",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.account.minimum-password-length" to "12",

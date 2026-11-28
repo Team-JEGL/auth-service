@@ -53,6 +53,9 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    testLogging {
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
 }
 
 kover {
@@ -74,7 +77,7 @@ val detekt by tasks.registering(JavaExec::class) {
     val kotlinSources = fileTree("src") { include("**/*.kt") }
     inputs.files(kotlinSources)
     onlyIf { !kotlinSources.isEmpty }
-    args("--input", "src", "--build-upon-default-config")
+    args("--input", "src", "--build-upon-default-config", "--config", "config/detekt/auth.yml")
 }
 
 tasks.check {

@@ -16,7 +16,7 @@ class ActivationOutbox(
     private val kafka: KafkaTemplate<String, String>,
     private val json: JsonMapper,
 ) {
-    @Scheduled(fixedDelayString = "${auth.outbox.poll-delay:1s}")
+    @Scheduled(fixedDelayString = "\${auth.outbox.poll-delay:1s}")
     @Transactional
     fun publish() {
         val event =
