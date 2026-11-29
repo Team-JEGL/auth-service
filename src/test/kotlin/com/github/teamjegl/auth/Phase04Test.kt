@@ -37,6 +37,7 @@ import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
@@ -47,6 +48,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
 import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
+import java.net.URI
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.Principal
@@ -164,6 +166,213 @@ class Phase04Test {
             .isEqualTo(claims.getStringClaim("sid"))
         assertThat(refresh(old).first).isEqualTo(400)
         assertThat(refresh(replacement).first).isEqualTo(400)
+    }
+
+    @Test
+    fun `users can list and revoke only their own sessions`() {
+        val first = newSession()
+        val second = exchangeCode(issueCode(first.first))
+        val other = newSession().second
+        val access = first.second.get("access_token").asText()
+        val sid = signedClaims(access).getStringClaim("sid")
+        assertThat(UUID.fromString(sid).version()).isEqualTo(7)
+        val path = "/api/v1/sessions"
+        assertThat(
+            mvc
+                .perform(get(path))
+                .andReturn()
+                .response.status,
+        ).isEqualTo(401)
+        val forbidden = mvc.perform(get(path).header("Authorization", "Bearer ${serviceToken()}")).andReturn().response
+        assertSessionProblem(forbidden, 403, "AUTH_INSUFFICIENT_SCOPE")
+        val firstPage = mvc.perform(get(path).param("limit", "1").header("Authorization", "Bearer $access")).andReturn().response
+        assertThat(firstPage.status).isEqualTo(200)
+        val page = json.readTree(firstPage.contentAsString)
+        assertThat(page.get("hasNext").asBoolean()).isTrue()
+        val next =
+            mvc
+                .perform(
+                    get(path).param("cursor", page.get("nextCursor").asText()).header("Authorization", "Bearer $access"),
+                ).andReturn()
+                .response
+        assertThat(next.status).isEqualTo(200)
+        val items = listOf(page.get("items").get(0), json.readTree(next.contentAsString).get("items").get(0))
+        assertThat(items.single { it.get("current").asBoolean() }.get("sessionId").asText()).isEqualTo(sid)
+        val otherSid = signedClaims(other.get("access_token").asText()).getStringClaim("sid")
+        assertThat(revoke("$path/$otherSid", access)).isEqualTo(404)
+        assertThat(revoke("$path/$sid", access)).isEqualTo(204)
+        assertThat(refresh(first.second.get("refresh_token").asText()).first).isEqualTo(400)
+        assertThat(revoke(path, access)).isEqualTo(204)
+        assertThat(refresh(second.get("refresh_token").asText()).first).isEqualTo(400)
+        assertThat(refresh(other.get("refresh_token").asText()).first).isEqualTo(200)
+    }
+
+    @Test
+    fun `session revocation forces OP reauthentication for the affected browsers`() {
+        val email = createSessionAccount()
+        val (firstBrowser, firstTokens) = newSession(email)
+        val (secondBrowser, secondTokens) = newSession(email)
+        val unissued = login(email)
+        assertThat(unissued.first).isTrue()
+        val (otherBrowser, _) = newSession()
+        val original = firstTokens.get("access_token").asText()
+        val sid = signedClaims(original).getStringClaim("sid")
+        val rotated = refresh(firstTokens.get("refresh_token").asText())
+        assertThat(rotated.first).isEqualTo(200)
+        val access = json.readTree(rotated.second).get("access_token").asText()
+        assertThat(signedClaims(access).getStringClaim("sid")).isEqualTo(sid)
+
+        assertThat(revoke("/api/v1/sessions/$sid", access)).isEqualTo(204)
+        assertLoginRequired(firstBrowser)
+        assertThat(issueCode(secondBrowser)).isNotBlank()
+
+        assertThat(revoke("/api/v1/sessions", secondTokens.get("access_token").asText())).isEqualTo(204)
+        assertLoginRequired(secondBrowser)
+        assertLoginRequired(unissued.second)
+        assertThat(issueCode(otherBrowser)).isNotBlank()
+        assertThat(issueCode(login(email).second)).isNotBlank()
+    }
+
+    private fun assertLoginRequired(session: MockHttpSession) {
+        val response = authorize(session)
+        assertThat(response.status).isEqualTo(302)
+        assertThat(URI.create(requireNotNull(response.redirectedUrl)).path).isEqualTo("/login")
+        assertThat(session.isInvalid).isTrue()
+    }
+
+    @Test
+    fun `session API distinguishes invalid audience and missing scope`() {
+        val (session) = newSession()
+        val wrongAudience = listSessionsWith(session, "openid user.profile:read")
+        assertSessionProblem(wrongAudience, 401, "AUTH_UNAUTHENTICATED")
+        assertThat(wrongAudience.getHeader("WWW-Authenticate")).contains("error=\"invalid_token\"").doesNotContain("audience")
+
+        val missingScope = listSessionsWith(session, "openid auth.account:read")
+        assertSessionProblem(missingScope, 403, "AUTH_INSUFFICIENT_SCOPE")
+        assertThat(missingScope.getHeader("WWW-Authenticate"))
+            .isEqualTo("Bearer error=\"insufficient_scope\", scope=\"auth.session:manage\"")
+    }
+
+    @Test
+    fun `session API checks scope before token kind`() {
+        val path = "/api/v1/sessions"
+        val service = serviceToken()
+        val noScope = mvc.perform(get(path).header("Authorization", "Bearer $service")).andReturn().response
+        assertSessionProblem(noScope, 403, "AUTH_INSUFFICIENT_SCOPE")
+        assertThat(noScope.getHeader("WWW-Authenticate"))
+            .isEqualTo("Bearer error=\"insufficient_scope\", scope=\"auth.session:manage\"")
+
+        val original = SignedJWT.parse(service)
+        val claims = JWTClaimsSet.Builder(original.jwtClaimsSet).claim("scope", "auth.session:manage").build()
+        val withScope = SignedJWT(original.header, claims).apply { sign(RSASSASigner(signingKey)) }.serialize()
+        val wrongKind = mvc.perform(get(path).header("Authorization", "Bearer $withScope")).andReturn().response
+        assertSessionProblem(wrongKind, 403, "AUTH_FORBIDDEN")
+        assertThat(wrongKind.getHeader("WWW-Authenticate")).isEqualTo("Bearer")
+    }
+
+    private fun listSessionsWith(
+        session: MockHttpSession,
+        scope: String,
+    ): MockHttpServletResponse {
+        val access = exchangeCode(issueCode(session, scope)).get("access_token").asText()
+        return mvc.perform(get("/api/v1/sessions").header("Authorization", "Bearer $access")).andReturn().response
+    }
+
+    private fun assertSessionProblem(
+        response: MockHttpServletResponse,
+        status: Int,
+        code: String,
+    ) {
+        assertThat(response.status).isEqualTo(status)
+        assertThat(response.contentType).startsWith("application/problem+json")
+        assertThat(response.getHeader("WWW-Authenticate")).startsWith("Bearer")
+        val problem = json.readTree(response.contentAsString)
+        assertThat(problem.get("status").asInt()).isEqualTo(status)
+        assertThat(problem.get("code").asText()).isEqualTo(code)
+        assertThat(problem.get("instance").asText()).isEqualTo("/api/v1/sessions")
+        assertThat(problem.get("traceId").asText()).matches("[0-9a-f]{32}")
+    }
+
+    @Test
+    fun `RFC 7009 revokes the family regardless of refresh ordering`() {
+        val revokedFirst = newSession().second.get("refresh_token").asText()
+        assertThat(revokeRefresh(revokedFirst)).isEqualTo(200)
+        assertThat(refresh(revokedFirst).first).isEqualTo(400)
+
+        val rotatedFirst = newSession().second.get("refresh_token").asText()
+        val rotated = refresh(rotatedFirst)
+        assertThat(rotated.first).isEqualTo(200)
+        val replacement = json.readTree(rotated.second).get("refresh_token").asText()
+        assertThat(revokeRefresh(rotatedFirst)).isEqualTo(200)
+        assertThat(refresh(replacement).first).isEqualTo(400)
+    }
+
+    private fun revokeRefresh(token: String): Int =
+        mvc
+            .perform(
+                post("/oauth2/revoke")
+                    .contentType("application/x-www-form-urlencoded")
+                    .param("token", token)
+                    .param("token_type_hint", "refresh_token")
+                    .param("client_id", "web-bff")
+                    .param("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+                    .param("client_assertion", assertion()),
+            ).andReturn()
+            .response.status
+
+    @Test
+    fun `OP logout redirects only to a registered URI`() {
+        val (session, tokens) = newSession()
+        val idToken = tokens.get("id_token").asText()
+        val rejected = logout(session, idToken, "https://unregistered.example.test/")
+        assertThat(rejected.status).isEqualTo(400)
+        assertThat(rejected.redirectedUrl).isNull()
+        val accepted = logout(session, idToken, LOGOUT_REDIRECT)
+        assertThat(accepted.status).isEqualTo(302)
+        assertThat(accepted.redirectedUrl).isEqualTo(LOGOUT_REDIRECT)
+        assertThat(session.isInvalid).isTrue()
+    }
+
+    private fun logout(
+        session: MockHttpSession,
+        idToken: String,
+        redirect: String,
+    ): MockHttpServletResponse =
+        mvc
+            .perform(
+                get("/connect/logout")
+                    .session(session)
+                    .queryParam("id_token_hint", idToken)
+                    .queryParam("post_logout_redirect_uri", redirect),
+            ).andReturn()
+            .response
+
+    private fun revoke(
+        path: String,
+        access: String,
+    ): Int =
+        mvc
+            .perform(delete(path).header("Authorization", "Bearer $access"))
+            .andReturn()
+            .response.status
+
+    private fun createSessionAccount(): String {
+        val email = "session-${UUID.randomUUID()}@example.test"
+        jdbc
+            .sql("insert into account (id, email, password_hash, activated_at) values (:id, :email, :hash, current_timestamp)")
+            .param(
+                "id",
+                com.github.teamjegl.auth.account.Accounts
+                    .uuidV7(Instant.now()),
+            ).param("email", email)
+            .param("hash", encoder.encode(PASSWORD))
+            .update()
+        return email
+    }
+
+    private fun newSession(email: String = createSessionAccount()): Pair<MockHttpSession, tools.jackson.databind.JsonNode> {
+        val session = login(email).also { assertThat(it.first).isTrue() }.second
+        return session to exchangeCode(issueCode(session))
     }
 
     @Test
@@ -296,26 +505,11 @@ class Phase04Test {
         return (result.response.redirectedUrl != "/login?error") to (result.request.getSession() as MockHttpSession)
     }
 
-    private fun issueCode(session: MockHttpSession): String {
-        val challenge =
-            Base64
-                .getUrlEncoder()
-                .withoutPadding()
-                .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()))
-        val result =
-            mvc
-                .perform(
-                    get("/oauth2/authorize")
-                        .session(session)
-                        .queryParam("response_type", "code")
-                        .queryParam("client_id", "web-bff")
-                        .queryParam("redirect_uri", REDIRECT)
-                        .queryParam("scope", "openid auth.account:read user.profile:read")
-                        .queryParam("state", UUID.randomUUID().toString())
-                        .queryParam("code_challenge", challenge)
-                        .queryParam("code_challenge_method", "S256"),
-                ).andReturn()
-                .response
+    private fun issueCode(
+        session: MockHttpSession,
+        scope: String = "openid auth.account:read auth.session:manage user.profile:read",
+    ): String {
+        val result = authorize(session, scope)
         return requireNotNull(
             UriComponentsBuilder
                 .fromUriString(requireNotNull(result.redirectedUrl))
@@ -323,6 +517,31 @@ class Phase04Test {
                 .queryParams
                 .getFirst("code"),
         )
+    }
+
+    private fun authorize(
+        session: MockHttpSession,
+        scope: String = "openid auth.account:read auth.session:manage user.profile:read",
+    ): MockHttpServletResponse {
+        val challenge =
+            Base64
+                .getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()))
+        return mvc
+            .perform(
+                get("/oauth2/authorize")
+                    .session(session)
+                    .accept("text/html")
+                    .queryParam("response_type", "code")
+                    .queryParam("client_id", "web-bff")
+                    .queryParam("redirect_uri", REDIRECT)
+                    .queryParam("scope", scope)
+                    .queryParam("state", UUID.randomUUID().toString())
+                    .queryParam("code_challenge", challenge)
+                    .queryParam("code_challenge_method", "S256"),
+            ).andReturn()
+            .response
     }
 
     private fun exchangeCode(code: String): tools.jackson.databind.JsonNode {
@@ -416,6 +635,7 @@ class Phase04Test {
     companion object {
         private const val ISSUER = "https://auth.example.test"
         private const val REDIRECT = "https://bff.example.test/oauth/callback"
+        private const val LOGOUT_REDIRECT = "https://bff.example.test/signed-out"
         private const val PASSWORD = "phase04 test password"
         private const val AUTH_TIME = 1_795_000_000L
         private const val MAIL_WAIT_SECONDS = 12L
@@ -473,7 +693,8 @@ class Phase04Test {
                 "auth.oauth.clients[0].id" to "web-bff",
                 "auth.oauth.clients[0].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
                 "auth.oauth.clients[0].redirect-uri" to REDIRECT,
-                "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,user.profile:read",
+                "auth.oauth.clients[0].post-logout-redirect-uri" to LOGOUT_REDIRECT,
+                "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,auth.session:manage,user.profile:read",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.account.minimum-password-length" to "12",
                 "auth.account.verification-lifetime" to "10m",

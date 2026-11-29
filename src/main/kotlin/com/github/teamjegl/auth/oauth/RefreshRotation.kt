@@ -1,12 +1,14 @@
 package com.github.teamjegl.auth.oauth
 
 import com.github.teamjegl.auth.account.Accounts
+import com.github.teamjegl.auth.account.LoginDetails
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.jdbc.core.JdbcOperations
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.security.authentication.AuthenticationProvider
 import org.springframework.security.core.Authentication
+import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes
 import org.springframework.security.oauth2.server.authorization.JdbcOAuth2AuthorizationService
@@ -15,8 +17,11 @@ import org.springframework.security.oauth2.server.authorization.OAuth2Authorizat
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationToken
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2TokenRevocationAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.transaction.support.TransactionTemplate
+import java.security.Principal
+import java.time.Instant
 import java.time.ZoneOffset
 
 @Configuration(proxyBeanMethods = false)
@@ -30,9 +35,56 @@ class AuthorizationPersistence {
     ): OAuth2AuthorizationService {
         val delegate = JdbcOAuth2AuthorizationService(operations, clients)
         return object : OAuth2AuthorizationService by delegate {
+            override fun findById(id: String): OAuth2Authorization? = delegate.findById(id)?.takeUnless(::revoked)
+
+            override fun findByToken(
+                token: String,
+                tokenType: OAuth2TokenType?,
+            ): OAuth2Authorization? = delegate.findByToken(token, tokenType)?.takeUnless(::revoked)
+
+            private fun revoked(authorization: OAuth2Authorization): Boolean =
+                jdbc
+                    .sql("select session_revoked from oauth2_authorization where id = :id")
+                    .param("id", authorization.id)
+                    .query(Boolean::class.javaObjectType)
+                    .optional()
+                    .orElse(true)
+
             override fun save(authorization: OAuth2Authorization) {
                 transaction.executeWithoutResult {
+                    val opLoginId =
+                        if (authorization.accessToken == null) {
+                            authorization
+                                .getAttribute<Authentication>(Principal::class.java.name)
+                                ?.let { LoginDetails.opLoginId(it.details) }
+                        } else {
+                            null
+                        }
+                    if (opLoginId != null) {
+                        val active =
+                            jdbc
+                                .sql("select not revoked from op_login where id = :id for update")
+                                .param("id", opLoginId)
+                                .query(Boolean::class.javaObjectType)
+                                .optional()
+                                .orElse(false)
+                        if (!active) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT)
+                    }
                     delegate.save(authorization)
+                    if (opLoginId != null) {
+                        jdbc
+                            .sql("update oauth2_authorization set op_login_id = :login where id = :id")
+                            .param("login", opLoginId)
+                            .param("id", authorization.id)
+                            .update()
+                    }
+                    if (authorization.authorizationGrantType == AuthorizationGrantType.AUTHORIZATION_CODE) {
+                        jdbc
+                            .sql("update oauth2_authorization set session_id = :sid where id = :id and session_id is null")
+                            .param("sid", Accounts.uuidV7(Instant.now()))
+                            .param("id", authorization.id)
+                            .update()
+                    }
                     val token = authorization.refreshToken?.token ?: return@executeWithoutResult
                     jdbc
                         .sql(
@@ -75,25 +127,52 @@ class RefreshRotation(
             }
         }
 
+    fun wrapRevocation(delegate: AuthenticationProvider): AuthenticationProvider =
+        object : AuthenticationProvider by delegate {
+            override fun authenticate(authentication: Authentication): Authentication? {
+                val request = authentication as OAuth2TokenRevocationAuthenticationToken
+                val client = request.principal as? OAuth2ClientAuthenticationToken
+                val clientId = client?.registeredClient?.id
+                if (client?.isAuthenticated != true || clientId == null) return delegate.authenticate(request)
+
+                return transaction.execute {
+                    val family = lockFamily(request.token, clientId)
+                    if (family == null) lockAccessToken(request.token, clientId)
+                    val current = family?.let(authorizations::findById)?.refreshToken?.token
+                    val revocation =
+                        if (current != null && current.tokenValue != request.token) {
+                            OAuth2TokenRevocationAuthenticationToken(current.tokenValue, client, request.tokenTypeHint)
+                        } else {
+                            request
+                        }
+                    delegate.authenticate(revocation)
+                }
+            }
+        }
+
+    private fun lockAccessToken(
+        token: String,
+        clientId: String,
+    ) {
+        jdbc
+            .sql(
+                """
+                select id from oauth2_authorization
+                where access_token_value = :token and registered_client_id = :client
+                for update
+                """.trimIndent(),
+            ).param("token", token)
+            .param("client", clientId)
+            .query(String::class.java)
+            .optional()
+    }
+
     private fun rotate(
         grant: OAuth2RefreshTokenAuthenticationToken,
         clientId: String,
         delegate: AuthenticationProvider,
     ): Authentication? {
-        val family =
-            jdbc
-                .sql(
-                    """
-                    select authz.id from refresh_history history
-                    join oauth2_authorization authz on authz.id = history.family
-                    where history.digest = :digest and history.client_id = :client
-                    for update of authz
-                    """.trimIndent(),
-                ).param("digest", Accounts.digest(grant.refreshToken))
-                .param("client", clientId)
-                .query(String::class.java)
-                .optional()
-                .orElse(null) ?: return null
+        val family = lockFamily(grant.refreshToken, clientId) ?: return null
 
         val current = authorizations.findById(family) ?: return null
         if (current.refreshToken?.token?.tokenValue != grant.refreshToken) {
@@ -103,4 +182,22 @@ class RefreshRotation(
 
         return delegate.authenticate(grant)
     }
+
+    private fun lockFamily(
+        token: String,
+        clientId: String,
+    ): String? =
+        jdbc
+            .sql(
+                """
+                select authz.id from refresh_history history
+                join oauth2_authorization authz on authz.id = history.family
+                where history.digest = :digest and history.client_id = :client and not authz.session_revoked
+                for update of authz
+                """.trimIndent(),
+            ).param("digest", Accounts.digest(token))
+            .param("client", clientId)
+            .query(String::class.java)
+            .optional()
+            .orElse(null)
 }

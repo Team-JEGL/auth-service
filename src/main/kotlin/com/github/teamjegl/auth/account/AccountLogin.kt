@@ -62,7 +62,13 @@ class AccountLogin(
             return null
         }
         updateAttempts(account.id, 0, null)
-        return LoginDetails.authentication(account.id, now.toInstant())
+        val opLoginId = UUID.randomUUID()
+        jdbc
+            .sql("insert into op_login (id, account_id) values (:id, :account)")
+            .param("id", opLoginId)
+            .param("account", account.id)
+            .update()
+        return LoginDetails.authentication(account.id, now.toInstant(), opLoginId)
     }
 
     private fun updateAttempts(

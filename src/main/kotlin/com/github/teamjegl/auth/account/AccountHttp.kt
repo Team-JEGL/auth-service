@@ -45,7 +45,7 @@ class AccountHttp(
         request: HttpServletRequest,
     ): ProblemDetail {
         val code = if (error is InvalidVerification) "AUTH_VERIFICATION_TOKEN_INVALID" else "VALIDATION_FAILED"
-        val traceId = traceId(request)
+        val traceId = requestTraceId(request)
         logger
             .atDebug()
             .addKeyValue("traceId", traceId)
@@ -70,18 +70,19 @@ class AccountHttp(
 
     class InvalidVerification : RuntimeException()
 
-    private fun traceId(request: HttpServletRequest): String {
-        val incoming = traceparent.matchEntire(request.getHeader("traceparent").orEmpty())
-        return MDC.get("traceId")?.takeIf(::validTraceId)
-            ?: incoming?.groupValues?.get(1)?.takeIf(::validTraceId)
-            ?: UUID.randomUUID().toString().replace("-", "")
-    }
-
-    private fun validTraceId(value: String): Boolean = traceIdPattern.matches(value) && value.any { it != '0' }
-
     private companion object {
         val logger = LoggerFactory.getLogger(AccountHttp::class.java)
-        val traceIdPattern = Regex("[0-9a-f]{32}")
-        val traceparent = Regex("00-([0-9a-f]{32})-(?!0{16}-)[0-9a-f]{16}-[0-9a-f]{2}")
     }
 }
+
+internal fun requestTraceId(request: HttpServletRequest): String {
+    val incoming = traceparent.matchEntire(request.getHeader("traceparent").orEmpty())
+    return MDC.get("traceId")?.takeIf(::validTraceId)
+        ?: incoming?.groupValues?.get(1)?.takeIf(::validTraceId)
+        ?: UUID.randomUUID().toString().replace("-", "")
+}
+
+private fun validTraceId(value: String): Boolean = traceIdPattern.matches(value) && value.any { it != '0' }
+
+private val traceIdPattern = Regex("[0-9a-f]{32}")
+private val traceparent = Regex("00-([0-9a-f]{32})-(?!0{16}-)[0-9a-f]{16}-[0-9a-f]{2}")

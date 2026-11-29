@@ -15,6 +15,8 @@ import org.springframework.context.annotation.Configuration
 import org.springframework.core.annotation.Order
 import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
+import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.security.authorization.AuthorizationDecision
 import org.springframework.security.config.Customizer.withDefaults
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.oauth2.core.AuthorizationGrantType
@@ -28,6 +30,7 @@ import org.springframework.security.oauth2.jwt.JwtValidators
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationProvider
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2TokenRevocationAuthenticationProvider
 import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings
@@ -38,6 +41,7 @@ import org.springframework.security.oauth2.server.authorization.token.OAuth2Toke
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
+import org.springframework.security.web.context.SecurityContextHolderFilter
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
 import java.net.URI
 import java.nio.file.Files
@@ -59,6 +63,7 @@ data class OAuthPolicy(
         val redirectUri: URI?,
         val userScopes: Set<String> = emptySet(),
         val serviceScopes: Set<String> = emptySet(),
+        val postLogoutRedirectUri: URI? = null,
     )
 }
 
@@ -70,6 +75,8 @@ class OAuthConfiguration {
     fun authorizationServer(
         http: HttpSecurity,
         rotation: RefreshRotation,
+        settings: AuthorizationServerSettings,
+        jdbc: JdbcClient,
     ): SecurityFilterChain {
         http
             .oauth2AuthorizationServer { server ->
@@ -84,6 +91,12 @@ class OAuthConfiguration {
                                     }.claim("backchannel_logout_supported", false)
                             }
                         }
+                    }.tokenRevocationEndpoint { endpoint ->
+                        endpoint.authenticationProviders { providers ->
+                            providers.replaceAll {
+                                if (it is OAuth2TokenRevocationAuthenticationProvider) rotation.wrapRevocation(it) else it
+                            }
+                        }
                     }.tokenEndpoint { endpoint ->
                         endpoint.authenticationProviders { providers ->
                             providers.replaceAll { if (it is OAuth2RefreshTokenAuthenticationProvider) rotation.wrap(it) else it }
@@ -96,12 +109,16 @@ class OAuthConfiguration {
                     MediaTypeRequestMatcher(MediaType.TEXT_HTML),
                 )
             }.oauth2ResourceServer { it.jwt(withDefaults()) }
+        http.addFilterAfter(OpLoginFilter(settings.authorizationEndpoint, jdbc), SecurityContextHolderFilter::class.java)
         return http.build()
     }
 
     @Bean
     @Order(2)
-    fun accountsApi(http: HttpSecurity): SecurityFilterChain =
+    fun accountsApi(
+        http: HttpSecurity,
+        errors: SessionSecurityErrors,
+    ): SecurityFilterChain =
         http
             .securityMatcher("/api/**")
             .authorizeHttpRequests {
@@ -111,11 +128,18 @@ class OAuthConfiguration {
                         val token = (principal.get() as? JwtAuthenticationToken)?.token
                         org.springframework.security.authorization
                             .AuthorizationDecision(token.canRegister())
+                    }.requestMatchers(HttpMethod.GET, "/api/v1/sessions")
+                    .access { principal, _ ->
+                        AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canManageSessions())
+                    }.requestMatchers(HttpMethod.DELETE, "/api/v1/sessions", "/api/v1/sessions/{sessionId}")
+                    .access { principal, _ ->
+                        AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canManageSessions())
                     }.anyRequest()
                     .denyAll()
             }.csrf { it.disable() }
             .sessionManagement { it.sessionCreationPolicy(org.springframework.security.config.http.SessionCreationPolicy.STATELESS) }
-            .oauth2ResourceServer { it.jwt(withDefaults()) }
+            .exceptionHandling { it.authenticationEntryPoint(errors).accessDeniedHandler(errors) }
+            .oauth2ResourceServer { it.jwt(withDefaults()).authenticationEntryPoint(errors).accessDeniedHandler(errors) }
             .build()
 
     private fun Jwt?.canRegister(): Boolean =
@@ -182,6 +206,11 @@ class OAuthConfiguration {
                 .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
                 .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
         }
+        client.postLogoutRedirectUri?.let { uri ->
+            require(client.redirectUri != null && uri.scheme == "https" && uri.host != null)
+            require(uri.fragment == null && uri.userInfo == null)
+            builder.postLogoutRedirectUri(uri.toString())
+        }
         if (client.serviceScopes.isNotEmpty()) builder.authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
         return builder.scopes { it.addAll(client.userScopes + client.serviceScopes) }.build()
     }
@@ -207,12 +236,15 @@ class OAuthConfiguration {
         }
 
     @Bean
-    fun tokenClaims(): OAuth2TokenCustomizer<JwtEncodingContext> =
+    fun tokenClaims(sessions: LoginSessions): OAuth2TokenCustomizer<JwtEncodingContext> =
         OAuth2TokenCustomizer { context ->
-            if (context.tokenType == OAuth2TokenType.ACCESS_TOKEN) customizeAccessToken(context)
+            if (context.tokenType == OAuth2TokenType.ACCESS_TOKEN) customizeAccessToken(context, sessions)
         }
 
-    private fun customizeAccessToken(context: JwtEncodingContext) {
+    private fun customizeAccessToken(
+        context: JwtEncodingContext,
+        sessions: LoginSessions,
+    ) {
         val client = context.registeredClient.clientId
         val service = context.authorizationGrantType == AuthorizationGrantType.CLIENT_CREDENTIALS
         val scopes = context.authorizedScopes
@@ -241,7 +273,7 @@ class OAuthConfiguration {
                 .claim("roles", roles)
                 .claim("auth_time", authTime)
                 .claim("amr", listOf("pwd"))
-                .claim("sid", requireNotNull(context.authorization).id)
+                .claim("sid", sessions.idFor(requireNotNull(context.authorization).id).toString())
         } else {
             claims.subject(client)
         }
