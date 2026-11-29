@@ -48,6 +48,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
 import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
+import java.net.URI
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.Principal
@@ -207,6 +208,39 @@ class Phase04Test {
     }
 
     @Test
+    fun `session revocation forces OP reauthentication for the affected browsers`() {
+        val email = createSessionAccount()
+        val (firstBrowser, firstTokens) = newSession(email)
+        val (secondBrowser, secondTokens) = newSession(email)
+        val unissued = login(email)
+        assertThat(unissued.first).isTrue()
+        val (otherBrowser, _) = newSession()
+        val original = firstTokens.get("access_token").asText()
+        val sid = signedClaims(original).getStringClaim("sid")
+        val rotated = refresh(firstTokens.get("refresh_token").asText())
+        assertThat(rotated.first).isEqualTo(200)
+        val access = json.readTree(rotated.second).get("access_token").asText()
+        assertThat(signedClaims(access).getStringClaim("sid")).isEqualTo(sid)
+
+        assertThat(revoke("/api/v1/sessions/$sid", access)).isEqualTo(204)
+        assertLoginRequired(firstBrowser)
+        assertThat(issueCode(secondBrowser)).isNotBlank()
+
+        assertThat(revoke("/api/v1/sessions", secondTokens.get("access_token").asText())).isEqualTo(204)
+        assertLoginRequired(secondBrowser)
+        assertLoginRequired(unissued.second)
+        assertThat(issueCode(otherBrowser)).isNotBlank()
+        assertThat(issueCode(login(email).second)).isNotBlank()
+    }
+
+    private fun assertLoginRequired(session: MockHttpSession) {
+        val response = authorize(session)
+        assertThat(response.status).isEqualTo(302)
+        assertThat(URI.create(requireNotNull(response.redirectedUrl)).path).isEqualTo("/login")
+        assertThat(session.isInvalid).isTrue()
+    }
+
+    @Test
     fun `session API distinguishes invalid audience and missing scope`() {
         val (session) = newSession()
         val wrongAudience = listSessionsWith(session, "openid user.profile:read")
@@ -322,7 +356,7 @@ class Phase04Test {
             .andReturn()
             .response.status
 
-    private fun newSession(): Pair<MockHttpSession, tools.jackson.databind.JsonNode> {
+    private fun createSessionAccount(): String {
         val email = "session-${UUID.randomUUID()}@example.test"
         jdbc
             .sql("insert into account (id, email, password_hash, activated_at) values (:id, :email, :hash, current_timestamp)")
@@ -333,6 +367,10 @@ class Phase04Test {
             ).param("email", email)
             .param("hash", encoder.encode(PASSWORD))
             .update()
+        return email
+    }
+
+    private fun newSession(email: String = createSessionAccount()): Pair<MockHttpSession, tools.jackson.databind.JsonNode> {
         val session = login(email).also { assertThat(it.first).isTrue() }.second
         return session to exchangeCode(issueCode(session))
     }
@@ -471,25 +509,7 @@ class Phase04Test {
         session: MockHttpSession,
         scope: String = "openid auth.account:read auth.session:manage user.profile:read",
     ): String {
-        val challenge =
-            Base64
-                .getUrlEncoder()
-                .withoutPadding()
-                .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()))
-        val result =
-            mvc
-                .perform(
-                    get("/oauth2/authorize")
-                        .session(session)
-                        .queryParam("response_type", "code")
-                        .queryParam("client_id", "web-bff")
-                        .queryParam("redirect_uri", REDIRECT)
-                        .queryParam("scope", scope)
-                        .queryParam("state", UUID.randomUUID().toString())
-                        .queryParam("code_challenge", challenge)
-                        .queryParam("code_challenge_method", "S256"),
-                ).andReturn()
-                .response
+        val result = authorize(session, scope)
         return requireNotNull(
             UriComponentsBuilder
                 .fromUriString(requireNotNull(result.redirectedUrl))
@@ -497,6 +517,31 @@ class Phase04Test {
                 .queryParams
                 .getFirst("code"),
         )
+    }
+
+    private fun authorize(
+        session: MockHttpSession,
+        scope: String = "openid auth.account:read auth.session:manage user.profile:read",
+    ): MockHttpServletResponse {
+        val challenge =
+            Base64
+                .getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()))
+        return mvc
+            .perform(
+                get("/oauth2/authorize")
+                    .session(session)
+                    .accept("text/html")
+                    .queryParam("response_type", "code")
+                    .queryParam("client_id", "web-bff")
+                    .queryParam("redirect_uri", REDIRECT)
+                    .queryParam("scope", scope)
+                    .queryParam("state", UUID.randomUUID().toString())
+                    .queryParam("code_challenge", challenge)
+                    .queryParam("code_challenge_method", "S256"),
+            ).andReturn()
+            .response
     }
 
     private fun exchangeCode(code: String): tools.jackson.databind.JsonNode {

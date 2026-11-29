@@ -1,6 +1,7 @@
 package com.github.teamjegl.auth.oauth
 
 import com.github.teamjegl.auth.account.Accounts
+import com.github.teamjegl.auth.account.LoginDetails
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.jdbc.core.JdbcOperations
@@ -19,6 +20,7 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2TokenRevocationAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.transaction.support.TransactionTemplate
+import java.security.Principal
 import java.time.Instant
 import java.time.ZoneOffset
 
@@ -50,7 +52,32 @@ class AuthorizationPersistence {
 
             override fun save(authorization: OAuth2Authorization) {
                 transaction.executeWithoutResult {
+                    val opLoginId =
+                        if (authorization.accessToken == null) {
+                            authorization
+                                .getAttribute<Authentication>(Principal::class.java.name)
+                                ?.let { LoginDetails.opLoginId(it.details) }
+                        } else {
+                            null
+                        }
+                    if (opLoginId != null) {
+                        val active =
+                            jdbc
+                                .sql("select not revoked from op_login where id = :id for update")
+                                .param("id", opLoginId)
+                                .query(Boolean::class.javaObjectType)
+                                .optional()
+                                .orElse(false)
+                        if (!active) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT)
+                    }
                     delegate.save(authorization)
+                    if (opLoginId != null) {
+                        jdbc
+                            .sql("update oauth2_authorization set op_login_id = :login where id = :id")
+                            .param("login", opLoginId)
+                            .param("id", authorization.id)
+                            .update()
+                    }
                     if (authorization.authorizationGrantType == AuthorizationGrantType.AUTHORIZATION_CODE) {
                         jdbc
                             .sql("update oauth2_authorization set session_id = :sid where id = :id and session_id is null")

@@ -15,6 +15,7 @@ import org.springframework.context.annotation.Configuration
 import org.springframework.core.annotation.Order
 import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
+import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.security.authorization.AuthorizationDecision
 import org.springframework.security.config.Customizer.withDefaults
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
@@ -40,6 +41,7 @@ import org.springframework.security.oauth2.server.authorization.token.OAuth2Toke
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
+import org.springframework.security.web.context.SecurityContextHolderFilter
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
 import java.net.URI
 import java.nio.file.Files
@@ -73,6 +75,8 @@ class OAuthConfiguration {
     fun authorizationServer(
         http: HttpSecurity,
         rotation: RefreshRotation,
+        settings: AuthorizationServerSettings,
+        jdbc: JdbcClient,
     ): SecurityFilterChain {
         http
             .oauth2AuthorizationServer { server ->
@@ -105,6 +109,7 @@ class OAuthConfiguration {
                     MediaTypeRequestMatcher(MediaType.TEXT_HTML),
                 )
             }.oauth2ResourceServer { it.jwt(withDefaults()) }
+        http.addFilterAfter(OpLoginFilter(settings.authorizationEndpoint, jdbc), SecurityContextHolderFilter::class.java)
         return http.build()
     }
 

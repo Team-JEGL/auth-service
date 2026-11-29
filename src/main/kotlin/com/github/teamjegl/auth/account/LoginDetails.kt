@@ -16,10 +16,12 @@ import java.util.UUID
  */
 object LoginDetails {
     private const val AUTH_TIME = "auth_time"
+    private const val OP_LOGIN_ID = "op_login_id"
 
     fun authentication(
         accountId: UUID,
         authTime: Instant,
+        opLoginId: UUID? = null,
     ): Authentication {
         val principal =
             User
@@ -33,9 +35,14 @@ object LoginDetails {
                 .issuedAt(authTime)
                 .build()
         return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.authorities + passwordFactor).apply {
-            details = linkedMapOf(AUTH_TIME to authTime.epochSecond.toString())
+            details =
+                linkedMapOf(AUTH_TIME to authTime.epochSecond.toString()).apply {
+                    if (opLoginId != null) put(OP_LOGIN_ID, opLoginId.toString())
+                }
         }
     }
 
     fun authTime(details: Any?): Long = requireNotNull((details as? Map<*, *>)?.get(AUTH_TIME) as? String).toLong()
+
+    internal fun opLoginId(details: Any?): UUID? = ((details as? Map<*, *>)?.get(OP_LOGIN_ID) as? String)?.let(UUID::fromString)
 }

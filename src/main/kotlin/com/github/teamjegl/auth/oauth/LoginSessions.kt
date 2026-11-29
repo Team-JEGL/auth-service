@@ -4,6 +4,7 @@ import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes
 import org.springframework.stereotype.Component
+import org.springframework.transaction.support.TransactionTemplate
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
@@ -25,6 +26,7 @@ internal data class SessionCursor(
 @Component
 class LoginSessions(
     private val jdbc: JdbcClient,
+    private val transaction: TransactionTemplate,
 ) {
     internal fun list(
         owner: String,
@@ -62,14 +64,69 @@ class LoginSessions(
     internal fun revoke(
         owner: String,
         sessionId: UUID?,
-    ): Boolean {
-        val match = if (sessionId == null) "" else "and session_id = :session"
-        val query =
+    ): Boolean =
+        transaction.execute {
+            val account = UUID.fromString(owner)
             jdbc
-                .sql("update oauth2_authorization set session_revoked = true where $ACTIVE_SESSION_SQL $match")
+                .sql("select id from account where id = :id for update")
+                .param("id", account)
+                .query(UUID::class.java)
+                .optional()
+            if (sessionId == null) {
+                jdbc
+                    .sql("update op_login set revoked = true where account_id = :account and not revoked")
+                    .param("account", account)
+                    .update()
+                jdbc
+                    .sql("update oauth2_authorization set session_revoked = true where principal_name = :owner and not session_revoked")
+                    .param("owner", owner)
+                    .update()
+                true
+            } else {
+                revokeOne(owner, sessionId)
+            }
+        } == true
+
+    private fun revokeOne(
+        owner: String,
+        sessionId: UUID,
+    ): Boolean {
+        val login =
+            jdbc
+                .sql("select op_login_id from oauth2_authorization where $ACTIVE_SESSION_SQL and session_id = :session")
                 .param("owner", owner)
-        if (sessionId != null) query.param("session", sessionId)
-        return query.update() > 0
+                .param("session", sessionId)
+                .query { row, _ -> row.getObject("op_login_id", UUID::class.java) }
+                .optional()
+                .orElse(null)
+        if (login != null) {
+            jdbc
+                .sql("select id from op_login where id = :id for update")
+                .param("id", login)
+                .query(UUID::class.java)
+                .single()
+        }
+        val revoked =
+            jdbc
+                .sql("update oauth2_authorization set session_revoked = true where $ACTIVE_SESSION_SQL and session_id = :session")
+                .param("owner", owner)
+                .param("session", sessionId)
+                .update() > 0
+        if (revoked && login != null) {
+            jdbc
+                .sql("update op_login set revoked = true where id = :login")
+                .param("login", login)
+                .update()
+            jdbc
+                .sql(
+                    """
+                    update oauth2_authorization set session_revoked = true
+                    where op_login_id = :login and access_token_issued_at is null and not session_revoked
+                    """.trimIndent(),
+                ).param("login", login)
+                .update()
+        }
+        return revoked
     }
 
     internal fun idFor(authorizationId: String): UUID =
