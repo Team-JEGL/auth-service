@@ -16,6 +16,7 @@ import org.springframework.security.oauth2.server.authorization.OAuth2Authorizat
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationToken
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2TokenRevocationAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.transaction.support.TransactionTemplate
 import java.time.Instant
@@ -99,25 +100,52 @@ class RefreshRotation(
             }
         }
 
+    fun wrapRevocation(delegate: AuthenticationProvider): AuthenticationProvider =
+        object : AuthenticationProvider by delegate {
+            override fun authenticate(authentication: Authentication): Authentication? {
+                val request = authentication as OAuth2TokenRevocationAuthenticationToken
+                val client = request.principal as? OAuth2ClientAuthenticationToken
+                val clientId = client?.registeredClient?.id
+                if (client?.isAuthenticated != true || clientId == null) return delegate.authenticate(request)
+
+                return transaction.execute {
+                    val family = lockFamily(request.token, clientId)
+                    if (family == null) lockAccessToken(request.token, clientId)
+                    val current = family?.let(authorizations::findById)?.refreshToken?.token
+                    val revocation =
+                        if (current != null && current.tokenValue != request.token) {
+                            OAuth2TokenRevocationAuthenticationToken(current.tokenValue, client, request.tokenTypeHint)
+                        } else {
+                            request
+                        }
+                    delegate.authenticate(revocation)
+                }
+            }
+        }
+
+    private fun lockAccessToken(
+        token: String,
+        clientId: String,
+    ) {
+        jdbc
+            .sql(
+                """
+                select id from oauth2_authorization
+                where access_token_value = :token and registered_client_id = :client
+                for update
+                """.trimIndent(),
+            ).param("token", token)
+            .param("client", clientId)
+            .query(String::class.java)
+            .optional()
+    }
+
     private fun rotate(
         grant: OAuth2RefreshTokenAuthenticationToken,
         clientId: String,
         delegate: AuthenticationProvider,
     ): Authentication? {
-        val family =
-            jdbc
-                .sql(
-                    """
-                    select authz.id from refresh_history history
-                    join oauth2_authorization authz on authz.id = history.family
-                    where history.digest = :digest and history.client_id = :client and not authz.session_revoked
-                    for update of authz
-                    """.trimIndent(),
-                ).param("digest", Accounts.digest(grant.refreshToken))
-                .param("client", clientId)
-                .query(String::class.java)
-                .optional()
-                .orElse(null) ?: return null
+        val family = lockFamily(grant.refreshToken, clientId) ?: return null
 
         val current = authorizations.findById(family) ?: return null
         if (current.refreshToken?.token?.tokenValue != grant.refreshToken) {
@@ -127,4 +155,22 @@ class RefreshRotation(
 
         return delegate.authenticate(grant)
     }
+
+    private fun lockFamily(
+        token: String,
+        clientId: String,
+    ): String? =
+        jdbc
+            .sql(
+                """
+                select authz.id from refresh_history history
+                join oauth2_authorization authz on authz.id = history.family
+                where history.digest = :digest and history.client_id = :client and not authz.session_revoked
+                for update of authz
+                """.trimIndent(),
+            ).param("digest", Accounts.digest(token))
+            .param("client", clientId)
+            .query(String::class.java)
+            .optional()
+            .orElse(null)
 }

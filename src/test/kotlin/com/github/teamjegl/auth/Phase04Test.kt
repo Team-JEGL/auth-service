@@ -183,7 +183,7 @@ class Phase04Test {
                 .response.status,
         ).isEqualTo(401)
         val forbidden = mvc.perform(get(path).header("Authorization", "Bearer ${serviceToken()}")).andReturn().response
-        assertThat(forbidden.status).isEqualTo(403)
+        assertSessionProblem(forbidden, 403, "AUTH_FORBIDDEN")
         val firstPage = mvc.perform(get(path).param("limit", "1").header("Authorization", "Bearer $access")).andReturn().response
         assertThat(firstPage.status).isEqualTo(200)
         val page = json.readTree(firstPage.contentAsString)
@@ -205,6 +205,48 @@ class Phase04Test {
         assertThat(refresh(second.get("refresh_token").asText()).first).isEqualTo(400)
         assertThat(refresh(other.get("refresh_token").asText()).first).isEqualTo(200)
     }
+
+    private fun assertSessionProblem(
+        response: MockHttpServletResponse,
+        status: Int,
+        code: String,
+    ) {
+        assertThat(response.status).isEqualTo(status)
+        assertThat(response.contentType).startsWith("application/problem+json")
+        assertThat(response.getHeader("WWW-Authenticate")).startsWith("Bearer")
+        val problem = json.readTree(response.contentAsString)
+        assertThat(problem.get("status").asInt()).isEqualTo(status)
+        assertThat(problem.get("code").asText()).isEqualTo(code)
+        assertThat(problem.get("instance").asText()).isEqualTo("/api/v1/sessions")
+        assertThat(problem.get("traceId").asText()).matches("[0-9a-f]{32}")
+    }
+
+    @Test
+    fun `RFC 7009 revokes the family regardless of refresh ordering`() {
+        val revokedFirst = newSession().second.get("refresh_token").asText()
+        assertThat(revokeRefresh(revokedFirst)).isEqualTo(200)
+        assertThat(refresh(revokedFirst).first).isEqualTo(400)
+
+        val rotatedFirst = newSession().second.get("refresh_token").asText()
+        val rotated = refresh(rotatedFirst)
+        assertThat(rotated.first).isEqualTo(200)
+        val replacement = json.readTree(rotated.second).get("refresh_token").asText()
+        assertThat(revokeRefresh(rotatedFirst)).isEqualTo(200)
+        assertThat(refresh(replacement).first).isEqualTo(400)
+    }
+
+    private fun revokeRefresh(token: String): Int =
+        mvc
+            .perform(
+                post("/oauth2/revoke")
+                    .contentType("application/x-www-form-urlencoded")
+                    .param("token", token)
+                    .param("token_type_hint", "refresh_token")
+                    .param("client_id", "web-bff")
+                    .param("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+                    .param("client_assertion", assertion()),
+            ).andReturn()
+            .response.status
 
     @Test
     fun `OP logout redirects only to a registered URI`() {

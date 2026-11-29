@@ -29,6 +29,7 @@ import org.springframework.security.oauth2.jwt.JwtValidators
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationProvider
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2TokenRevocationAuthenticationProvider
 import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings
@@ -86,6 +87,12 @@ class OAuthConfiguration {
                                     }.claim("backchannel_logout_supported", false)
                             }
                         }
+                    }.tokenRevocationEndpoint { endpoint ->
+                        endpoint.authenticationProviders { providers ->
+                            providers.replaceAll {
+                                if (it is OAuth2TokenRevocationAuthenticationProvider) rotation.wrapRevocation(it) else it
+                            }
+                        }
                     }.tokenEndpoint { endpoint ->
                         endpoint.authenticationProviders { providers ->
                             providers.replaceAll { if (it is OAuth2RefreshTokenAuthenticationProvider) rotation.wrap(it) else it }
@@ -103,7 +110,10 @@ class OAuthConfiguration {
 
     @Bean
     @Order(2)
-    fun accountsApi(http: HttpSecurity): SecurityFilterChain =
+    fun accountsApi(
+        http: HttpSecurity,
+        errors: SessionSecurityErrors,
+    ): SecurityFilterChain =
         http
             .securityMatcher("/api/**")
             .authorizeHttpRequests {
@@ -123,7 +133,8 @@ class OAuthConfiguration {
                     .denyAll()
             }.csrf { it.disable() }
             .sessionManagement { it.sessionCreationPolicy(org.springframework.security.config.http.SessionCreationPolicy.STATELESS) }
-            .oauth2ResourceServer { it.jwt(withDefaults()) }
+            .exceptionHandling { it.authenticationEntryPoint(errors).accessDeniedHandler(errors) }
+            .oauth2ResourceServer { it.jwt(withDefaults()).authenticationEntryPoint(errors).accessDeniedHandler(errors) }
             .build()
 
     private fun Jwt?.canRegister(): Boolean =
