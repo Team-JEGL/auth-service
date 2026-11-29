@@ -58,6 +58,8 @@ import java.time.Instant
 import java.util.Base64
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -335,15 +337,20 @@ class Phase04Test {
         val first = login(email).second
         val second = login(email).second
         repeat(2) { mfa(first, "verify", "wrong") }
-        val start = java.util.concurrent.CyclicBarrier(2)
-        val results =
-            listOf(first, second).map { browser ->
-                java.util.concurrent.CompletableFuture.supplyAsync {
-                    start.await(10, TimeUnit.SECONDS)
-                    mfa(browser, "verify", "wrong").status
+        val start = CyclicBarrier(2)
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val results =
+                listOf(first, second).map { browser ->
+                    workers.submit<Int> {
+                        start.await(10, TimeUnit.SECONDS)
+                        mfa(browser, "verify", "wrong").status
+                    }
                 }
-            }
-        assertThat(results.map { it.get(10, TimeUnit.SECONDS) }).containsExactly(429, 429)
+            assertThat(results.map { it.get(10, TimeUnit.SECONDS) }).containsExactly(429, 429)
+        } finally {
+            workers.shutdownNow()
+        }
         assertThat(mfaFailures(email)).isEqualTo(3)
     }
 
