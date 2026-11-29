@@ -191,31 +191,18 @@ class Phase04Test {
                 .perform(
                     get("/oauth2/authorize")
                         .session(session)
-                        .param("response_type", "code")
-                        .param("client_id", "web-bff")
-                        .param("redirect_uri", REDIRECT)
-                        .param("scope", "openid auth.account:read user.profile:read")
-                        .param("state", UUID.randomUUID().toString())
-                        .param("code_challenge", challenge)
-                        .param("code_challenge_method", "S256"),
+                        .queryParam("response_type", "code")
+                        .queryParam("client_id", "web-bff")
+                        .queryParam("redirect_uri", REDIRECT)
+                        .queryParam("scope", "openid auth.account:read user.profile:read")
+                        .queryParam("state", UUID.randomUUID().toString())
+                        .queryParam("code_challenge", challenge)
+                        .queryParam("code_challenge_method", "S256"),
                 ).andReturn()
                 .response
         return requireNotNull(
             UriComponentsBuilder
-                .fromUriString(
-                    requireNotNull(result.redirectedUrl) {
-                        // DIAGNOSTIC: remove after the authorize failure is understood. No secret values.
-                        val context =
-                            session.getAttribute("SPRING_SECURITY_CONTEXT")
-                                as? org.springframework.security.core.context.SecurityContext
-                        "authorize status=${result.status} error=${result.errorMessage} " +
-                            "wwwAuthenticate=${result.getHeader("WWW-Authenticate")} forwarded=${result.forwardedUrl} " +
-                            "authentication=${context?.authentication?.javaClass?.simpleName} " +
-                            "authenticated=${context?.authentication?.isAuthenticated} " +
-                            "authorities=${context?.authentication?.authorities?.map { it.authority }} " +
-                            "detailsType=${context?.authentication?.details?.javaClass?.simpleName}"
-                    },
-                )
+                .fromUriString(requireNotNull(result.redirectedUrl))
                 .build()
                 .queryParams
                 .getFirst("code"),
