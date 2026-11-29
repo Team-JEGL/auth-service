@@ -43,6 +43,8 @@ import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
+import java.time.Instant
+import java.util.Date
 import java.util.UUID
 
 @ConfigurationProperties("auth.oauth")
@@ -233,10 +235,11 @@ class OAuthConfiguration {
                     .mapNotNull { it.authority }
                     .filter { it.startsWith("ROLE_") }
                     .map { it.removePrefix("ROLE_") }
+            val authTime = Date.from(Instant.ofEpochSecond(LoginDetails.authTime(principal.details)))
             claims
                 .subject(principal.name)
                 .claim("roles", roles)
-                .claim("auth_time", LoginDetails.authTime(principal.details))
+                .claim("auth_time", authTime)
                 .claim("amr", listOf("pwd"))
                 .claim("sid", requireNotNull(context.authorization).id)
         } else {
