@@ -15,6 +15,7 @@ import org.springframework.context.annotation.Configuration
 import org.springframework.core.annotation.Order
 import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
+import org.springframework.security.authorization.AuthorizationDecision
 import org.springframework.security.config.Customizer.withDefaults
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.oauth2.core.AuthorizationGrantType
@@ -59,6 +60,7 @@ data class OAuthPolicy(
         val redirectUri: URI?,
         val userScopes: Set<String> = emptySet(),
         val serviceScopes: Set<String> = emptySet(),
+        val postLogoutRedirectUri: URI? = null,
     )
 }
 
@@ -111,6 +113,12 @@ class OAuthConfiguration {
                         val token = (principal.get() as? JwtAuthenticationToken)?.token
                         org.springframework.security.authorization
                             .AuthorizationDecision(token.canRegister())
+                    }.requestMatchers(HttpMethod.GET, "/api/v1/sessions")
+                    .access { principal, _ ->
+                        AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canManageSessions())
+                    }.requestMatchers(HttpMethod.DELETE, "/api/v1/sessions", "/api/v1/sessions/{sessionId}")
+                    .access { principal, _ ->
+                        AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canManageSessions())
                     }.anyRequest()
                     .denyAll()
             }.csrf { it.disable() }
@@ -122,6 +130,11 @@ class OAuthConfiguration {
         this != null && subject == "web-bff" && getClaimAsString("client_id") == "web-bff" &&
             "auth-service" in audience.orEmpty() && !hasClaim("roles") &&
             getClaimAsString("scope").orEmpty().split(' ').contains("auth.account:register")
+
+    private fun Jwt?.canManageSessions(): Boolean =
+        this != null && !subject.isNullOrBlank() && subject != getClaimAsString("client_id") && hasClaim("roles") &&
+            !getClaimAsString("sid").isNullOrBlank() && "auth-service" in audience.orEmpty() &&
+            getClaimAsString("scope").orEmpty().split(' ').contains("auth.session:manage")
 
     @Bean
     @Order(3)
@@ -182,6 +195,11 @@ class OAuthConfiguration {
                 .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
                 .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
         }
+        client.postLogoutRedirectUri?.let { uri ->
+            require(client.redirectUri != null && uri.scheme == "https" && uri.host != null)
+            require(uri.fragment == null && uri.userInfo == null)
+            builder.postLogoutRedirectUri(uri.toString())
+        }
         if (client.serviceScopes.isNotEmpty()) builder.authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
         return builder.scopes { it.addAll(client.userScopes + client.serviceScopes) }.build()
     }
@@ -207,12 +225,15 @@ class OAuthConfiguration {
         }
 
     @Bean
-    fun tokenClaims(): OAuth2TokenCustomizer<JwtEncodingContext> =
+    fun tokenClaims(sessions: LoginSessions): OAuth2TokenCustomizer<JwtEncodingContext> =
         OAuth2TokenCustomizer { context ->
-            if (context.tokenType == OAuth2TokenType.ACCESS_TOKEN) customizeAccessToken(context)
+            if (context.tokenType == OAuth2TokenType.ACCESS_TOKEN) customizeAccessToken(context, sessions)
         }
 
-    private fun customizeAccessToken(context: JwtEncodingContext) {
+    private fun customizeAccessToken(
+        context: JwtEncodingContext,
+        sessions: LoginSessions,
+    ) {
         val client = context.registeredClient.clientId
         val service = context.authorizationGrantType == AuthorizationGrantType.CLIENT_CREDENTIALS
         val scopes = context.authorizedScopes
@@ -241,7 +262,7 @@ class OAuthConfiguration {
                 .claim("roles", roles)
                 .claim("auth_time", authTime)
                 .claim("amr", listOf("pwd"))
-                .claim("sid", requireNotNull(context.authorization).id)
+                .claim("sid", sessions.idFor(requireNotNull(context.authorization).id).toString())
         } else {
             claims.subject(client)
         }

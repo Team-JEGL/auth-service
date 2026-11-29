@@ -15,3 +15,10 @@ Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka�
 가입 시 계정과 이메일 Outbox 항목을 함께 기록합니다. Outbox에는 계정 ID와 AES-GCM으로 암호화한 인증 토큰을 저장합니다. 커밋 후 백그라운드에서 주소를 조회해 메일을 보내며, 재시도에는 같은 멱등 키를 사용합니다. 성공하거나 만료된 항목은 삭제합니다.
 
 활성화와 Outbox 삽입은 같은 PostgreSQL 트랜잭션에 들어갑니다. Kafka 발행은 최소 한 번 전달하며 소비자는 이벤트 ID로 중복 제거합니다. Refresh Token 재사용을 감지하면 해당 토큰 계열을 폐기합니다. 이미 발급된 Access JWT는 15분 만료까지 유효합니다.
+
+## 로그인 세션과 OP 로그아웃
+
+- 사용자 액세스 토큰의 `sid`는 로그인 승인 건의 UUID v7이며 Refresh Token 회전 후에도 유지됩니다. 기존 토큰은 만료 전까지 이전 `sid`로 현재 세션을 표시할 수 있습니다.
+- `auth.session:manage` 권한과 `auth-service` audience가 있는 사용자 토큰으로 `GET /api/v1/sessions`, `DELETE /api/v1/sessions/{sessionId}`, `DELETE /api/v1/sessions`를 호출합니다. 폐기된 세션은 갱신할 수 없으며, 이미 발급한 JWT는 하위 Resource Server에서 만료까지 유효할 수 있습니다.
+- OIDC 로그아웃은 Discovery의 `end_session_endpoint`를 사용합니다. RP가 `id_token_hint`를 제공하는 경우 `auth.oauth.clients[].post-logout-redirect-uri`에 등록된 HTTPS URI로만 돌아갈 수 있습니다. URI 값은 환경에서 지정합니다.
+- web-bff는 현재 브라우저에 토큰을 전달하지 않도록 `id_token_hint` 없이 로그아웃을 요청합니다. Spring Security의 OP는 이 요청에 힌트를 요구하므로 BFF와 OP 간 로그아웃 확인 흐름은 후속 작업입니다. Back-Channel Logout 전파는 D-C19 결정 이후 적용합니다.

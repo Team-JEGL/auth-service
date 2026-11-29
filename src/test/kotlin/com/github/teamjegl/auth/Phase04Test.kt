@@ -37,6 +37,7 @@ import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
@@ -164,6 +165,96 @@ class Phase04Test {
             .isEqualTo(claims.getStringClaim("sid"))
         assertThat(refresh(old).first).isEqualTo(400)
         assertThat(refresh(replacement).first).isEqualTo(400)
+    }
+
+    @Test
+    fun `users can list and revoke only their own sessions`() {
+        val first = newSession()
+        val second = exchangeCode(issueCode(first.first))
+        val other = newSession().second
+        val access = first.second.get("access_token").asText()
+        val sid = signedClaims(access).getStringClaim("sid")
+        assertThat(UUID.fromString(sid).version()).isEqualTo(7)
+        val path = "/api/v1/sessions"
+        assertThat(
+            mvc
+                .perform(get(path))
+                .andReturn()
+                .response.status,
+        ).isEqualTo(401)
+        val forbidden = mvc.perform(get(path).header("Authorization", "Bearer ${serviceToken()}")).andReturn().response
+        assertThat(forbidden.status).isEqualTo(403)
+        val firstPage = mvc.perform(get(path).param("limit", "1").header("Authorization", "Bearer $access")).andReturn().response
+        assertThat(firstPage.status).isEqualTo(200)
+        val page = json.readTree(firstPage.contentAsString)
+        assertThat(page.get("hasNext").asBoolean()).isTrue()
+        val next =
+            mvc
+                .perform(
+                    get(path).param("cursor", page.get("nextCursor").asText()).header("Authorization", "Bearer $access"),
+                ).andReturn()
+                .response
+        assertThat(next.status).isEqualTo(200)
+        val items = listOf(page.get("items").get(0), json.readTree(next.contentAsString).get("items").get(0))
+        assertThat(items.single { it.get("current").asBoolean() }.get("sessionId").asText()).isEqualTo(sid)
+        val otherSid = signedClaims(other.get("access_token").asText()).getStringClaim("sid")
+        assertThat(revoke("$path/$otherSid", access)).isEqualTo(404)
+        assertThat(revoke("$path/$sid", access)).isEqualTo(204)
+        assertThat(refresh(first.second.get("refresh_token").asText()).first).isEqualTo(400)
+        assertThat(revoke(path, access)).isEqualTo(204)
+        assertThat(refresh(second.get("refresh_token").asText()).first).isEqualTo(400)
+        assertThat(refresh(other.get("refresh_token").asText()).first).isEqualTo(200)
+    }
+
+    @Test
+    fun `OP logout redirects only to a registered URI`() {
+        val (session, tokens) = newSession()
+        val idToken = tokens.get("id_token").asText()
+        val rejected = logout(session, idToken, "https://unregistered.example.test/")
+        assertThat(rejected.status).isEqualTo(400)
+        assertThat(rejected.redirectedUrl).isNull()
+        val accepted = logout(session, idToken, LOGOUT_REDIRECT)
+        assertThat(accepted.status).isEqualTo(302)
+        assertThat(accepted.redirectedUrl).isEqualTo(LOGOUT_REDIRECT)
+        assertThat(session.isInvalid).isTrue()
+    }
+
+    private fun logout(
+        session: MockHttpSession,
+        idToken: String,
+        redirect: String,
+    ): MockHttpServletResponse =
+        mvc
+            .perform(
+                get("/connect/logout")
+                    .session(session)
+                    .queryParam("id_token_hint", idToken)
+                    .queryParam("post_logout_redirect_uri", redirect),
+            ).andReturn()
+            .response
+
+    private fun revoke(
+        path: String,
+        access: String,
+    ): Int =
+        mvc
+            .perform(delete(path).header("Authorization", "Bearer $access"))
+            .andReturn()
+            .response.status
+
+    private fun newSession(): Pair<MockHttpSession, tools.jackson.databind.JsonNode> {
+        val email = "session-${UUID.randomUUID()}@example.test"
+        jdbc
+            .sql("insert into account (id, email, password_hash, activated_at) values (:id, :email, :hash, current_timestamp)")
+            .param(
+                "id",
+                com.github.teamjegl.auth.account.Accounts
+                    .uuidV7(Instant.now()),
+            ).param("email", email)
+            .param("hash", encoder.encode(PASSWORD))
+            .update()
+        val session = login(email).also { assertThat(it.first).isTrue() }.second
+        return session to exchangeCode(issueCode(session))
     }
 
     @Test
@@ -310,7 +401,7 @@ class Phase04Test {
                         .queryParam("response_type", "code")
                         .queryParam("client_id", "web-bff")
                         .queryParam("redirect_uri", REDIRECT)
-                        .queryParam("scope", "openid auth.account:read user.profile:read")
+                        .queryParam("scope", "openid auth.account:read auth.session:manage user.profile:read")
                         .queryParam("state", UUID.randomUUID().toString())
                         .queryParam("code_challenge", challenge)
                         .queryParam("code_challenge_method", "S256"),
@@ -416,6 +507,7 @@ class Phase04Test {
     companion object {
         private const val ISSUER = "https://auth.example.test"
         private const val REDIRECT = "https://bff.example.test/oauth/callback"
+        private const val LOGOUT_REDIRECT = "https://bff.example.test/signed-out"
         private const val PASSWORD = "phase04 test password"
         private const val AUTH_TIME = 1_795_000_000L
         private const val MAIL_WAIT_SECONDS = 12L
@@ -473,7 +565,8 @@ class Phase04Test {
                 "auth.oauth.clients[0].id" to "web-bff",
                 "auth.oauth.clients[0].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
                 "auth.oauth.clients[0].redirect-uri" to REDIRECT,
-                "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,user.profile:read",
+                "auth.oauth.clients[0].post-logout-redirect-uri" to LOGOUT_REDIRECT,
+                "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,auth.session:manage,user.profile:read",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.account.minimum-password-length" to "12",
                 "auth.account.verification-lifetime" to "10m",
