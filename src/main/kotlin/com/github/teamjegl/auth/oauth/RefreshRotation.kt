@@ -50,6 +50,15 @@ class AuthorizationPersistence {
                     .optional()
                     .orElse(true)
 
+            private fun lockActiveAuthorization(id: String) {
+                jdbc
+                    .sql("select id from oauth2_authorization where id = :id and not session_revoked for update")
+                    .param("id", id)
+                    .query(String::class.java)
+                    .optional()
+                    .orElseThrow { OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT) }
+            }
+
             override fun save(authorization: OAuth2Authorization) {
                 transaction.executeWithoutResult {
                     val opLoginId =
@@ -69,6 +78,11 @@ class AuthorizationPersistence {
                                 .optional()
                                 .orElse(false)
                         if (!active) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT)
+                    }
+                    if (authorization.accessToken != null &&
+                        authorization.authorizationGrantType == AuthorizationGrantType.AUTHORIZATION_CODE
+                    ) {
+                        lockActiveAuthorization(authorization.id)
                     }
                     delegate.save(authorization)
                     if (opLoginId != null) {

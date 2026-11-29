@@ -31,7 +31,14 @@ internal class OpLoginFilter(
             val active =
                 id != null &&
                     jdbc
-                        .sql("select not revoked from op_login where id = :id")
+                        .sql(
+                            """
+                            select not login.revoked and account.administrator = :mfa
+                            from op_login login join account on account.id = login.account_id
+                            where login.id = :id and account.id = :account
+                            """.trimIndent(),
+                        ).param("mfa", LoginDetails.completedMfa(authentication.details))
+                        .param("account", java.util.UUID.fromString(authentication.name))
                         .param("id", id)
                         .query(Boolean::class.javaObjectType)
                         .optional()
