@@ -67,7 +67,7 @@ class AccountLogin(
                 .roles("USER")
                 .build()
         return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.authorities).apply {
-            details = mapOf("auth_time" to now.toEpochSecond())
+            details = linkedMapOf("auth_time" to now.toEpochSecond())
         }
     }
 
