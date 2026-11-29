@@ -63,7 +63,7 @@ class SessionSecurityErrors(
                 commence(request, response, InvalidBearerTokenException("The access token is invalid"))
             }
 
-            token != null && token.isSessionUser() && !token.hasSessionScope() -> {
+            token != null && !token.hasSessionScope() -> {
                 response.status = HttpStatus.FORBIDDEN.value()
                 response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\", scope=\"$SESSION_SCOPE\"")
                 write(request, response, HttpStatus.FORBIDDEN, "AUTH_INSUFFICIENT_SCOPE")
@@ -103,7 +103,7 @@ class SessionSecurityErrors(
 
 private const val SESSION_SCOPE = "auth.session:manage"
 
-internal fun Jwt?.canManageSessions(): Boolean = this != null && hasSessionAudience() && isSessionUser() && hasSessionScope()
+internal fun Jwt?.canManageSessions(): Boolean = this != null && hasSessionAudience() && hasSessionScope() && isSessionUser()
 
 private fun Jwt.hasSessionAudience(): Boolean = "auth-service" in audience.orEmpty()
 

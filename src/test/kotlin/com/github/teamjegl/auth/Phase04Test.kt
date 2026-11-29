@@ -183,7 +183,7 @@ class Phase04Test {
                 .response.status,
         ).isEqualTo(401)
         val forbidden = mvc.perform(get(path).header("Authorization", "Bearer ${serviceToken()}")).andReturn().response
-        assertSessionProblem(forbidden, 403, "AUTH_FORBIDDEN")
+        assertSessionProblem(forbidden, 403, "AUTH_INSUFFICIENT_SCOPE")
         val firstPage = mvc.perform(get(path).param("limit", "1").header("Authorization", "Bearer $access")).andReturn().response
         assertThat(firstPage.status).isEqualTo(200)
         val page = json.readTree(firstPage.contentAsString)
@@ -217,6 +217,23 @@ class Phase04Test {
         assertSessionProblem(missingScope, 403, "AUTH_INSUFFICIENT_SCOPE")
         assertThat(missingScope.getHeader("WWW-Authenticate"))
             .isEqualTo("Bearer error=\"insufficient_scope\", scope=\"auth.session:manage\"")
+    }
+
+    @Test
+    fun `session API checks scope before token kind`() {
+        val path = "/api/v1/sessions"
+        val service = serviceToken()
+        val noScope = mvc.perform(get(path).header("Authorization", "Bearer $service")).andReturn().response
+        assertSessionProblem(noScope, 403, "AUTH_INSUFFICIENT_SCOPE")
+        assertThat(noScope.getHeader("WWW-Authenticate"))
+            .isEqualTo("Bearer error=\"insufficient_scope\", scope=\"auth.session:manage\"")
+
+        val original = SignedJWT.parse(service)
+        val claims = JWTClaimsSet.Builder(original.jwtClaimsSet).claim("scope", "auth.session:manage").build()
+        val withScope = SignedJWT(original.header, claims).apply { sign(RSASSASigner(signingKey)) }.serialize()
+        val wrongKind = mvc.perform(get(path).header("Authorization", "Bearer $withScope")).andReturn().response
+        assertSessionProblem(wrongKind, 403, "AUTH_FORBIDDEN")
+        assertThat(wrongKind.getHeader("WWW-Authenticate")).isEqualTo("Bearer")
     }
 
     private fun listSessionsWith(
