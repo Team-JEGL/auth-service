@@ -11,7 +11,7 @@ import java.util.UUID
 @Component
 class VerificationEmailOutbox(
     private val jdbc: JdbcClient,
-    private val cipher: VerificationCipher,
+    private val cipher: SecretCipher,
     private val mail: VerificationEmail,
     policy: AccountPolicy,
 ) {

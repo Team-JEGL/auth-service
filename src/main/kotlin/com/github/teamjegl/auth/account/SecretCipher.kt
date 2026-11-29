@@ -7,12 +7,12 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-class VerificationCipher(
+class SecretCipher(
     encodedKey: String,
 ) {
     private val key =
         Base64.getDecoder().decode(encodedKey).let {
-            require(it.size == KEY_BYTES) { "Verification outbox requires a 256-bit AES key" }
+            require(it.size == KEY_BYTES) { "A 256-bit AES key is required" }
             SecretKeySpec(it, "AES")
         }
     private val random = SecureRandom()

@@ -5,6 +5,7 @@ import org.springframework.security.authentication.AuthenticationProvider
 import org.springframework.security.authentication.BadCredentialsException
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
 import org.springframework.security.core.Authentication
+import org.springframework.security.core.AuthenticationException
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.stereotype.Component
 import org.springframework.transaction.support.TransactionTemplate
@@ -14,30 +15,38 @@ import java.time.ZoneOffset
 import java.util.UUID
 
 @Component
-class AccountLogin(
+internal class AccountLogin(
     private val jdbc: JdbcClient,
     private val transaction: TransactionTemplate,
     private val encoder: PasswordEncoder,
     private val policy: AccountPolicy,
     private val clock: Clock,
+    private val mfa: AdministratorMfa,
 ) : AuthenticationProvider {
     private val dummyHash = encoder.encode(UUID.randomUUID().toString())
 
     override fun authenticate(authentication: Authentication): Authentication {
         val password = authentication.credentials.toString()
         if (password.length > 128) throw BadCredentialsException("Invalid credentials")
-        return transaction.execute { login(authentication.name.trim().lowercase(), password) }
-            ?: throw BadCredentialsException("Invalid credentials")
+        return when (val result = transaction.execute { login(authentication.name.trim().lowercase(), password) }) {
+            is LoginResult.Complete -> result.authentication
+            is LoginResult.Challenge -> throw AdministratorMfaRequired(result.challenge)
+            null -> throw BadCredentialsException("Invalid credentials")
+        }
     }
 
     private fun login(
         email: String,
         password: String,
-    ): Authentication? {
+    ): LoginResult? {
         val account =
             jdbc
-                .sql("select id, password_hash, activated_at, failures, locked_until from account where email = :email for update")
-                .param("email", email)
+                .sql(
+                    """
+                    select id, password_hash, activated_at, failures, locked_until, administrator, mfa_generation
+                    from account where email = :email for update
+                    """.trimIndent(),
+                ).param("email", email)
                 .query { row, _ ->
                     LoginRecord(
                         row.getObject("id", UUID::class.java),
@@ -45,6 +54,8 @@ class AccountLogin(
                         row.getObject("activated_at", OffsetDateTime::class.java) != null,
                         row.getInt("failures"),
                         row.getObject("locked_until", OffsetDateTime::class.java),
+                        row.getBoolean("administrator"),
+                        row.getLong("mfa_generation"),
                     )
                 }.optional()
                 .orElse(null)
@@ -62,13 +73,11 @@ class AccountLogin(
             return null
         }
         updateAttempts(account.id, 0, null)
-        val opLoginId = UUID.randomUUID()
-        jdbc
-            .sql("insert into op_login (id, account_id) values (:id, :account)")
-            .param("id", opLoginId)
-            .param("account", account.id)
-            .update()
-        return LoginDetails.authentication(account.id, now.toInstant(), opLoginId)
+        return if (account.administrator) {
+            LoginResult.Challenge(mfa.begin(account.id, account.generation))
+        } else {
+            LoginResult.Complete(LoginDetails.open(jdbc, account.id, now.toInstant()))
+        }
     }
 
     private fun updateAttempts(
@@ -93,5 +102,21 @@ class AccountLogin(
         val active: Boolean,
         val failures: Int,
         val lockedUntil: OffsetDateTime?,
+        val administrator: Boolean,
+        val generation: Long,
     )
+
+    private sealed interface LoginResult {
+        class Complete(
+            val authentication: Authentication,
+        ) : LoginResult
+
+        class Challenge(
+            val challenge: MfaChallenge,
+        ) : LoginResult
+    }
 }
+
+internal class AdministratorMfaRequired(
+    val challenge: MfaChallenge,
+) : AuthenticationException("Second factor required")

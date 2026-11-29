@@ -10,7 +10,7 @@ import java.util.UUID
 @Repository
 class JdbcAccounts(
     private val jdbc: JdbcClient,
-    private val cipher: VerificationCipher,
+    private val cipher: SecretCipher,
 ) : AccountStore {
     override fun register(
         id: UUID,
