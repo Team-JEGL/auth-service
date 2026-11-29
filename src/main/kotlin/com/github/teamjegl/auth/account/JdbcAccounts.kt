@@ -10,30 +10,39 @@ import java.util.UUID
 @Repository
 class JdbcAccounts(
     private val jdbc: JdbcClient,
+    private val cipher: VerificationCipher,
 ) : AccountStore {
     override fun register(
         id: UUID,
         email: String,
         passwordHash: String,
-        digest: String,
+        token: String,
         expires: Instant,
-    ): Boolean =
+    ) {
+        val protectedToken = cipher.encrypt(id, token)
         jdbc
             .sql(
                 """
-                insert into accounts (id, email, password_hash, verification_digest, verification_expires)
-                values (:id, :email, :password, :digest, :expires)
-                on conflict (email) do update set password_hash = excluded.password_hash,
-                    verification_digest = excluded.verification_digest, verification_expires = excluded.verification_expires,
-                    failures = 0, locked_until = null
-                where accounts.activated_at is null and accounts.verification_expires <= current_timestamp
+                with registered as (
+                    insert into account (id, email, password_hash, verification_digest, verification_expires)
+                    values (:id, :email, :password, :digest, :expires)
+                    on conflict (email) do update set password_hash = excluded.password_hash,
+                        verification_digest = excluded.verification_digest, verification_expires = excluded.verification_expires,
+                        failures = 0, locked_until = null
+                    where account.activated_at is null and account.verification_expires <= current_timestamp
+                    returning id
+                )
+                insert into verification_email_outbox (id, account_id, verification_digest, encrypted_token, expires_at)
+                select :id, id, :digest, :encrypted, :expires from registered
                 """.trimIndent(),
             ).param("id", id)
             .param("email", email)
             .param("password", passwordHash)
-            .param("digest", digest)
+            .param("digest", Accounts.digest(token))
             .param("expires", expires.atOffset(ZoneOffset.UTC))
-            .update() == 1
+            .param("encrypted", protectedToken)
+            .update()
+    }
 
     @Transactional
     override fun activate(
@@ -45,7 +54,7 @@ class JdbcAccounts(
             jdbc
                 .sql(
                     """
-                    update accounts set activated_at = :at, verification_digest = null, verification_expires = null
+                    update account set activated_at = :at, verification_digest = null, verification_expires = null
                     where verification_digest = :digest and verification_expires > :at and activated_at is null
                     returning id
                     """.trimIndent(),

@@ -19,7 +19,7 @@ class AccountsTest {
                     id: UUID,
                     email: String,
                     passwordHash: String,
-                    digest: String,
+                    token: String,
                     expires: Instant,
                 ) = error("unexpected registration")
 
@@ -33,7 +33,7 @@ class AccountsTest {
                 }
             }
         val accounts =
-            Accounts(store, { it }, { _, _ -> }, Clock.fixed(now, ZoneOffset.UTC), 12, Duration.ofMinutes(10))
+            Accounts(store, { it }, Clock.fixed(now, ZoneOffset.UTC), 12, Duration.ofMinutes(10))
 
         assertThat(accounts.verify("token")).isTrue()
         assertThat(submittedDigest).matches("[0-9a-f]{64}").isNotEqualTo("token")

@@ -36,7 +36,7 @@ class AccountLogin(
     ): Authentication? {
         val account =
             jdbc
-                .sql("select id, password_hash, activated_at, failures, locked_until from accounts where email = :email for update")
+                .sql("select id, password_hash, activated_at, failures, locked_until from account where email = :email for update")
                 .param("email", email)
                 .query { row, _ ->
                     LoginRecord(
@@ -49,8 +49,11 @@ class AccountLogin(
                 }.optional()
                 .orElse(null)
         val now = clock.instant().atOffset(ZoneOffset.UTC)
-        if (account?.lockedUntil?.isAfter(now) == true) return null
-        if (!encoder.matches(password, account?.hash ?: dummyHash) || account?.active != true) {
+        val locked = account?.lockedUntil?.isAfter(now) == true
+        val hash = if (locked) dummyHash else account?.hash ?: dummyHash
+        val matches = encoder.matches(password, hash)
+        if (locked) return null
+        if (!matches || account?.active != true) {
             if (account != null) {
                 val failures = if (account.lockedUntil == null) account.failures + 1 else 1
                 val lock = if (failures >= policy.maximumFailures) now.plus(policy.lockDuration) else null
@@ -68,7 +71,7 @@ class AccountLogin(
         lock: OffsetDateTime?,
     ) {
         jdbc
-            .sql("update accounts set failures = :failures, locked_until = :lock where id = :id")
+            .sql("update account set failures = :failures, locked_until = :lock where id = :id")
             .param("id", id)
             .param("failures", failures)
             .param("lock", lock, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)

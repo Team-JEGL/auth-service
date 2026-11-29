@@ -17,11 +17,16 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.mockito.Mockito.clearInvocations
+import org.mockito.Mockito.mockingDetails
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.mock.web.MockHttpSession
 import org.springframework.security.core.Authentication
 import org.springframework.security.core.authority.FactorGrantedAuthority
+import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService
@@ -30,6 +35,7 @@ import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequ
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
@@ -44,6 +50,7 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.Principal
+import java.security.SecureRandom
 import java.time.Duration
 import java.time.Instant
 import java.util.Base64
@@ -51,6 +58,7 @@ import java.util.Date
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @SpringBootTest
 class Phase04Test {
@@ -65,6 +73,12 @@ class Phase04Test {
 
     @Autowired
     private lateinit var clients: RegisteredClientRepository
+
+    @Autowired
+    private lateinit var jdbc: JdbcClient
+
+    @MockitoSpyBean
+    private lateinit var encoder: PasswordEncoder
 
     private lateinit var mvc: MockMvc
 
@@ -122,7 +136,9 @@ class Phase04Test {
                 .getFirst("token")
         val request = """{"token":"$verification"}"""
         assertThat(accountPost("/api/v1/email-verifications", request, access)).isEqualTo(204)
-        assertThat(accountPost("/api/v1/email-verifications", request, access)).isEqualTo(400)
+        val invalid = accountResponse("/api/v1/email-verifications", request, access)
+        assertThat(invalid.status).isEqualTo(400)
+        assertThat(json.readTree(invalid.contentAsString).get("traceId").asText()).matches("[0-9a-f]{32}")
         val accountId = activationEvent()
         val session = login(email).also { assertThat(it.first).isTrue() }.second
         val response = exchangeCode(issueCode(session))
@@ -148,6 +164,57 @@ class Phase04Test {
             .isEqualTo(claims.getStringClaim("sid"))
         assertThat(refresh(old).first).isEqualTo(400)
         assertThat(refresh(replacement).first).isEqualTo(400)
+    }
+
+    @Test
+    fun `mail failure leaves an encrypted retry and both registrations have the same response`() {
+        val access = serviceToken()
+        val address = "outbox-${UUID.randomUUID()}@example.test"
+        val request = """{"email":"$address","password":"$PASSWORD"}"""
+        val registration = accountResponse("/api/v1/accounts", request, access)
+        val failed = requireNotNull(outboxMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS))
+        val duplicate = accountResponse("/api/v1/accounts", request, access)
+        assertThat(registration.status).isEqualTo(202)
+        assertThat(duplicate.status).isEqualTo(registration.status)
+        assertThat(duplicate.contentAsString).isEqualTo(registration.contentAsString)
+        val key = UUID.fromString(failed.first)
+        val saved =
+            jdbc
+                .sql("select encrypted_token from verification_email_outbox where id = :id")
+                .param("id", key)
+                .query { row, _ -> row.getBytes("encrypted_token") }
+                .single()
+        val actionUrl = json.readTree(failed.second).get("variables").get("actionUrl").asText()
+        val token = UriComponentsBuilder.fromUriString(actionUrl).build().queryParams.getFirst("token")
+        assertThat(saved.decodeToString()).doesNotContain(address, requireNotNull(token))
+        assertThat(outboxMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo(failed)
+    }
+
+    @Test
+    fun `locked and missing accounts both verify the dummy hash`() {
+        val address = "locked-${UUID.randomUUID()}@example.test"
+        val accountHash = requireNotNull(encoder.encode(PASSWORD))
+        assertThat(accountHash).startsWith("\$argon2id\$v=19\$m=19456,t=2,p=1\$")
+        jdbc
+            .sql(
+                """
+                insert into account (id, email, password_hash, activated_at, locked_until)
+                values (:id, :email, :hash, current_timestamp, current_timestamp + interval '1 minute')
+                """.trimIndent(),
+            ).param("id", UUID.randomUUID())
+            .param("email", address)
+            .param("hash", accountHash)
+            .update()
+        clearInvocations(encoder)
+        assertThat(login(address).first).isFalse()
+        assertThat(login("missing-${UUID.randomUUID()}@example.test").first).isFalse()
+        val hashes =
+            mockingDetails(encoder)
+                .invocations
+                .filter { it.method.name == "matches" }
+                .map { it.getArgument<String>(1) }
+        assertThat(hashes).hasSize(2).doesNotContain(accountHash)
+        assertThat(hashes.distinct()).hasSize(1)
     }
 
     @Test
@@ -301,11 +368,17 @@ class Phase04Test {
         path: String,
         body: String,
         token: String,
-    ): Int =
+    ): Int = accountResponse(path, body, token).status
+
+    private fun accountResponse(
+        path: String,
+        body: String,
+        token: String,
+    ): MockHttpServletResponse =
         mvc
             .perform(post(path).header("Authorization", "Bearer $token").contentType("application/json").content(body))
             .andReturn()
-            .response.status
+            .response
 
     private fun activationEvent(): String {
         val configuration =
@@ -318,11 +391,14 @@ class Phase04Test {
             consumer.subscribe(listOf("auth.account.events"))
             repeat(10) {
                 val records = consumer.poll(Duration.ofSeconds(1))
-                for (record in records) {
+                if (!records.isEmpty) {
+                    assertThat(records.count()).isEqualTo(1)
+                    val record = records.iterator().next()
                     val envelope = json.readTree(record.value())
                     assertThat(envelope.get("type").asText()).isEqualTo("auth.account.activated.v1")
                     val id = envelope.get("data").get("accountId").asText()
                     assertThat(record.key()).isEqualTo(id)
+                    assertThat(consumer.poll(Duration.ofSeconds(3)).count()).isZero()
                     return id
                 }
             }
@@ -335,6 +411,8 @@ class Phase04Test {
         private const val REDIRECT = "https://bff.example.test/oauth/callback"
         private const val PASSWORD = "phase04 test password"
         private const val AUTH_TIME = 1_795_000_000L
+        private const val MAIL_WAIT_SECONDS = 12L
+        private const val SERVICE_UNAVAILABLE = 503
         private val verifier = "K".repeat(43)
         private val signingKey =
             RSAKeyGenerator(
@@ -345,12 +423,21 @@ class Phase04Test {
         private val postgres = PostgreSQLContainer(DockerImageName.parse("postgres:17-alpine"))
         private val kafka = KafkaContainer(DockerImageName.parse("apache/kafka-native:3.9.1"))
         private val mail = LinkedBlockingQueue<String>()
+        private val outboxMail = LinkedBlockingQueue<Pair<String, String>>()
+        private val failOutboxMail = AtomicBoolean(true)
         private val stub =
             HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
                 createContext("/api/v1/emails") { exchange ->
                     exchange.use {
-                        mail.add(it.requestBody.bufferedReader().readText())
-                        it.sendResponseHeaders(202, -1)
+                        val body = it.requestBody.bufferedReader().readText()
+                        val isOutboxTest = body.contains("\"recipient\":\"outbox-")
+                        val status = if (isOutboxTest && failOutboxMail.getAndSet(false)) SERVICE_UNAVAILABLE else 202
+                        it.sendResponseHeaders(status, -1)
+                        if (isOutboxTest) {
+                            outboxMail.add(it.requestHeaders.getFirst("Idempotency-Key") to body)
+                        } else {
+                            mail.add(body)
+                        }
                     }
                 }
                 createContext("/jwks") { exchange ->
@@ -388,6 +475,7 @@ class Phase04Test {
                 "auth.account.notification-url" to "http://127.0.0.1:${stub.address.port}",
                 "auth.account.verification-page" to "https://bff.example.test/verify",
                 "auth.account.notification-timeout" to "2s",
+                "auth.account.verification-outbox-key" to Base64.getEncoder().encodeToString(SecureRandom().generateSeed(32)),
             ).forEach { (name, value) -> registry.add(name) { value } }
         }
 

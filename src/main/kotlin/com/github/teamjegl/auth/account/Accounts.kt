@@ -14,9 +14,9 @@ interface AccountStore {
         id: UUID,
         email: String,
         passwordHash: String,
-        digest: String,
+        token: String,
         expires: Instant,
-    ): Boolean
+    )
 
     fun activate(
         digest: String,
@@ -26,6 +26,7 @@ interface AccountStore {
 
 fun interface VerificationEmail {
     fun send(
+        id: UUID,
         email: String,
         token: String,
     )
@@ -34,7 +35,6 @@ fun interface VerificationEmail {
 class Accounts(
     private val store: AccountStore,
     private val hash: (String) -> String,
-    private val mail: VerificationEmail,
     private val clock: Clock,
     private val minimumPasswordLength: Int,
     private val verificationLifetime: Duration,
@@ -47,9 +47,7 @@ class Accounts(
         val now = clock.instant()
         val token = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes))
         val address = email.trim().lowercase()
-        if (store.register(uuidV7(now), address, hash(password), digest(token), now.plus(verificationLifetime))) {
-            mail.send(address, token)
-        }
+        store.register(uuidV7(now), address, hash(password), token, now.plus(verificationLifetime))
     }
 
     fun verify(token: String): Boolean = token.length in 1..128 && store.activate(digest(token), clock.instant())

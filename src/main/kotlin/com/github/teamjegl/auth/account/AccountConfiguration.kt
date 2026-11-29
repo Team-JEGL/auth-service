@@ -12,10 +12,9 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.time.Clock
 import java.time.Duration
-import java.util.UUID
 
 @ConfigurationProperties("auth.account")
-data class AccountPolicy(
+class AccountPolicy(
     val minimumPasswordLength: Int,
     val verificationLifetime: Duration,
     val maximumFailures: Int,
@@ -23,10 +22,20 @@ data class AccountPolicy(
     val notificationUrl: URI,
     val verificationPage: URI,
     val notificationTimeout: Duration,
+    val verificationOutboxKey: String,
+    val argon2MemoryKib: Int = MINIMUM_MEMORY_KIB,
+    val argon2Iterations: Int = MINIMUM_ITERATIONS,
+    val argon2Parallelism: Int = 1,
 ) {
     init {
         require(minimumPasswordLength in 1..128 && maximumFailures > 0)
         require(listOf(verificationLifetime, lockDuration, notificationTimeout).all { it > Duration.ZERO })
+        require(argon2MemoryKib >= MINIMUM_MEMORY_KIB && argon2Iterations >= MINIMUM_ITERATIONS && argon2Parallelism >= 1)
+    }
+
+    private companion object {
+        const val MINIMUM_MEMORY_KIB = 19 * 1024
+        const val MINIMUM_ITERATIONS = 2
     }
 }
 
@@ -36,16 +45,19 @@ class AccountConfiguration {
     fun clock(): Clock = Clock.systemUTC()
 
     @Bean
-    fun passwordEncoder(): PasswordEncoder = Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8()
+    fun passwordEncoder(policy: AccountPolicy): PasswordEncoder =
+        Argon2PasswordEncoder(16, 32, policy.argon2Parallelism, policy.argon2MemoryKib, policy.argon2Iterations)
+
+    @Bean
+    fun verificationCipher(policy: AccountPolicy) = VerificationCipher(policy.verificationOutboxKey)
 
     @Bean
     fun accounts(
         store: AccountStore,
         encoder: PasswordEncoder,
-        email: VerificationEmail,
         clock: Clock,
         policy: AccountPolicy,
-    ) = Accounts(store, { requireNotNull(encoder.encode(it)) }, email, clock, policy.minimumPasswordLength, policy.verificationLifetime)
+    ) = Accounts(store, { requireNotNull(encoder.encode(it)) }, clock, policy.minimumPasswordLength, policy.verificationLifetime)
 
     @Bean
     fun verificationEmail(policy: AccountPolicy): VerificationEmail {
@@ -57,7 +69,7 @@ class AccountConfiguration {
                 .baseUrl(policy.notificationUrl.toString())
                 .requestFactory(factory)
                 .build()
-        return VerificationEmail { recipient, token ->
+        return VerificationEmail { id, recipient, token ->
             val actionUrl =
                 UriComponentsBuilder
                     .fromUri(policy.verificationPage)
@@ -67,7 +79,7 @@ class AccountConfiguration {
             client
                 .post()
                 .uri("/api/v1/emails")
-                .header("Idempotency-Key", UUID.randomUUID().toString())
+                .header("Idempotency-Key", id.toString())
                 .body(
                     mapOf(
                         "recipient" to recipient,
