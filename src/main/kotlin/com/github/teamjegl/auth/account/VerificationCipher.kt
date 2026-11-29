@@ -7,7 +7,9 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-class VerificationCipher(encodedKey: String) {
+class VerificationCipher(
+    encodedKey: String,
+) {
     private val key =
         Base64.getDecoder().decode(encodedKey).let {
             require(it.size == KEY_BYTES) { "Verification outbox requires a 256-bit AES key" }

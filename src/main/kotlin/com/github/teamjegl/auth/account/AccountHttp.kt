@@ -46,7 +46,11 @@ class AccountHttp(
     ): ProblemDetail {
         val code = if (error is InvalidVerification) "AUTH_VERIFICATION_TOKEN_INVALID" else "VALIDATION_FAILED"
         val traceId = traceId(request)
-        logger.atDebug().addKeyValue("traceId", traceId).addKeyValue("code", code).log("Account request rejected")
+        logger
+            .atDebug()
+            .addKeyValue("traceId", traceId)
+            .addKeyValue("code", code)
+            .log("Account request rejected")
         return ProblemDetail.forStatus(HttpStatus.BAD_REQUEST).apply {
             type = URI.create("urn:team-jegl:problem:" + code.lowercase().replace('_', '-'))
             instance = URI.create(request.requestURI)
@@ -66,10 +70,12 @@ class AccountHttp(
 
     class InvalidVerification : RuntimeException()
 
-    private fun traceId(request: HttpServletRequest): String =
-        MDC.get("traceId")?.takeIf(::validTraceId)
-            ?: traceparent.matchEntire(request.getHeader("traceparent").orEmpty())?.groupValues?.get(1)?.takeIf(::validTraceId)
+    private fun traceId(request: HttpServletRequest): String {
+        val incoming = traceparent.matchEntire(request.getHeader("traceparent").orEmpty())
+        return MDC.get("traceId")?.takeIf(::validTraceId)
+            ?: incoming?.groupValues?.get(1)?.takeIf(::validTraceId)
             ?: UUID.randomUUID().toString().replace("-", "")
+    }
 
     private fun validTraceId(value: String): Boolean = traceIdPattern.matches(value) && value.any { it != '0' }
 

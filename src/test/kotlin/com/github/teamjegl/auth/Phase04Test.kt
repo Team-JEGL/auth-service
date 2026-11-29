@@ -184,8 +184,10 @@ class Phase04Test {
                 .param("id", key)
                 .query { row, _ -> row.getBytes("encrypted_token") }
                 .single()
-        val actionUrl = json.readTree(failed.second).get("variables").get("actionUrl").asText()
-        val token = UriComponentsBuilder.fromUriString(actionUrl).build().queryParams.getFirst("token")
+        val message = json.readTree(failed.second)
+        val actionUrl = message.get("variables").get("actionUrl").asText()
+        val link = UriComponentsBuilder.fromUriString(actionUrl).build()
+        val token = link.queryParams.getFirst("token")
         assertThat(saved.decodeToString()).doesNotContain(address, requireNotNull(token))
         assertThat(outboxMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo(failed)
     }
@@ -207,15 +209,20 @@ class Phase04Test {
             .update()
         clearInvocations(encoder)
         assertThat(login(address).first).isFalse()
+        val lockedHashes = checkedHashes()
+        clearInvocations(encoder)
         assertThat(login("missing-${UUID.randomUUID()}@example.test").first).isFalse()
-        val hashes =
-            mockingDetails(encoder)
-                .invocations
-                .filter { it.method.name == "matches" }
-                .map { it.getArgument<String>(1) }
-        assertThat(hashes).hasSize(2).doesNotContain(accountHash)
-        assertThat(hashes.distinct()).hasSize(1)
+        val missingHashes = checkedHashes()
+        assertThat(lockedHashes).isNotEmpty().doesNotContain(accountHash)
+        assertThat(lockedHashes).isEqualTo(missingHashes)
+        assertThat(lockedHashes.distinct()).hasSize(1)
     }
+
+    private fun checkedHashes(): List<String> =
+        mockingDetails(encoder)
+            .invocations
+            .filter { it.method.name == "matches" }
+            .map { it.getArgument<String>(1) }
 
     @Test
     fun `login authentication survives authorization persistence`() {

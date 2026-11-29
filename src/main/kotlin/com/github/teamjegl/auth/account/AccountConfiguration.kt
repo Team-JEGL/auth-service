@@ -1,5 +1,6 @@
 package com.github.teamjegl.auth.account
 
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -22,15 +23,21 @@ class AccountPolicy(
     val notificationUrl: URI,
     val verificationPage: URI,
     val notificationTimeout: Duration,
-    val verificationOutboxKey: String,
-    val argon2MemoryKib: Int = MINIMUM_MEMORY_KIB,
-    val argon2Iterations: Int = MINIMUM_ITERATIONS,
-    val argon2Parallelism: Int = 1,
 ) {
     init {
         require(minimumPasswordLength in 1..128 && maximumFailures > 0)
         require(listOf(verificationLifetime, lockDuration, notificationTimeout).all { it > Duration.ZERO })
-        require(argon2MemoryKib >= MINIMUM_MEMORY_KIB && argon2Iterations >= MINIMUM_ITERATIONS && argon2Parallelism >= 1)
+    }
+}
+
+@ConfigurationProperties("auth.account.argon2")
+class Argon2Policy(
+    val memoryKib: Int = MINIMUM_MEMORY_KIB,
+    val iterations: Int = MINIMUM_ITERATIONS,
+    val parallelism: Int = 1,
+) {
+    init {
+        require(memoryKib >= MINIMUM_MEMORY_KIB && iterations >= MINIMUM_ITERATIONS && parallelism >= 1)
     }
 
     private companion object {
@@ -45,11 +52,13 @@ class AccountConfiguration {
     fun clock(): Clock = Clock.systemUTC()
 
     @Bean
-    fun passwordEncoder(policy: AccountPolicy): PasswordEncoder =
-        Argon2PasswordEncoder(16, 32, policy.argon2Parallelism, policy.argon2MemoryKib, policy.argon2Iterations)
+    fun passwordEncoder(policy: Argon2Policy): PasswordEncoder =
+        Argon2PasswordEncoder(16, 32, policy.parallelism, policy.memoryKib, policy.iterations)
 
     @Bean
-    fun verificationCipher(policy: AccountPolicy) = VerificationCipher(policy.verificationOutboxKey)
+    fun verificationCipher(
+        @Value("\${auth.account.verification-outbox-key}") encodedKey: String,
+    ) = VerificationCipher(encodedKey)
 
     @Bean
     fun accounts(

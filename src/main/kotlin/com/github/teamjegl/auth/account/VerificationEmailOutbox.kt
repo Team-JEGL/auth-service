@@ -15,7 +15,11 @@ class VerificationEmailOutbox(
     private val mail: VerificationEmail,
     policy: AccountPolicy,
 ) {
-    private val leaseMillis = policy.notificationTimeout.multipliedBy(2).plusSeconds(1).toMillis()
+    private val leaseMillis =
+        policy.notificationTimeout
+            .multipliedBy(2)
+            .plusSeconds(1)
+            .toMillis()
 
     @Scheduled(fixedDelayString = "\${auth.outbox.email-poll-delay:1s}")
     fun publish() {
