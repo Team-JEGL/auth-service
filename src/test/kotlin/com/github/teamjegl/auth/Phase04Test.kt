@@ -21,6 +21,7 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.mock.web.MockHttpSession
 import org.springframework.security.core.Authentication
+import org.springframework.security.core.authority.FactorGrantedAuthority
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService
@@ -134,6 +135,8 @@ class Phase04Test {
         assertThat(claims.getStringListClaim("roles")).containsExactly("USER")
         assertThat(claims.getStringListClaim("amr")).containsExactly("pwd")
         assertThat(claims.getLongClaim("auth_time")).isPositive()
+        val idToken = SignedJWT.parse(response.get("id_token").asText()).jwtClaimsSet
+        assertThat(idToken.getLongClaim("auth_time")).isEqualTo(claims.getLongClaim("auth_time"))
         assertThat(claims.getStringClaim("sid")).isNotBlank()
         assertThat(claims.getClaim("email")).isNull()
         val old = response.get("refresh_token").asText()
@@ -165,7 +168,10 @@ class Phase04Test {
         val restored = requireNotNull(stored.getAttribute<Authentication>(Principal::class.java.name))
         assertThat(restored.isAuthenticated).isTrue()
         assertThat(restored.name).isEqualTo(principal.name)
-        assertThat(restored.authorities.map { it.authority }).containsExactly("ROLE_USER")
+        assertThat(restored.authorities.map { it.authority })
+            .containsExactlyInAnyOrder("ROLE_USER", FactorGrantedAuthority.PASSWORD_AUTHORITY)
+        val factor = restored.authorities.filterIsInstance<FactorGrantedAuthority>().single()
+        assertThat(factor.issuedAt).isEqualTo(authTime)
         assertThat(LoginDetails.authTime(restored.details)).isEqualTo(AUTH_TIME)
         authorizations.remove(stored)
     }

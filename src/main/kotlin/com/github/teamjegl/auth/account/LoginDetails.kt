@@ -2,6 +2,7 @@ package com.github.teamjegl.auth.account
 
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
 import org.springframework.security.core.Authentication
+import org.springframework.security.core.authority.FactorGrantedAuthority
 import org.springframework.security.core.userdetails.User
 import java.time.Instant
 import java.util.UUID
@@ -26,7 +27,12 @@ object LoginDetails {
                 .password("")
                 .roles("USER")
                 .build()
-        return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.authorities).apply {
+        val passwordFactor =
+            FactorGrantedAuthority
+                .withAuthority(FactorGrantedAuthority.PASSWORD_AUTHORITY)
+                .issuedAt(authTime)
+                .build()
+        return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.authorities + passwordFactor).apply {
             details = linkedMapOf(AUTH_TIME to authTime.epochSecond.toString())
         }
     }

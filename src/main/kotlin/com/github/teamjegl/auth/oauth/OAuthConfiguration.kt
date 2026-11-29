@@ -228,9 +228,14 @@ class OAuthConfiguration {
             .claim("scope", scopes.sorted().joinToString(" "))
         if (!service) {
             val principal = requireNotNull(context.getPrincipal<org.springframework.security.core.Authentication>())
+            val roles =
+                principal.authorities
+                    .mapNotNull { it.authority }
+                    .filter { it.startsWith("ROLE_") }
+                    .map { it.removePrefix("ROLE_") }
             claims
                 .subject(principal.name)
-                .claim("roles", principal.authorities.mapNotNull { it.authority?.removePrefix("ROLE_") })
+                .claim("roles", roles)
                 .claim("auth_time", LoginDetails.authTime(principal.details))
                 .claim("amr", listOf("pwd"))
                 .claim("sid", requireNotNull(context.authorization).id)
