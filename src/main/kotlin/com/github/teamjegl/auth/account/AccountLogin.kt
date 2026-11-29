@@ -5,7 +5,6 @@ import org.springframework.security.authentication.AuthenticationProvider
 import org.springframework.security.authentication.BadCredentialsException
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
 import org.springframework.security.core.Authentication
-import org.springframework.security.core.userdetails.User
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.stereotype.Component
 import org.springframework.transaction.support.TransactionTemplate
@@ -60,15 +59,7 @@ class AccountLogin(
             return null
         }
         updateAttempts(account.id, 0, null)
-        val principal =
-            User
-                .withUsername(account.id.toString())
-                .password("")
-                .roles("USER")
-                .build()
-        return UsernamePasswordAuthenticationToken.authenticated(principal, null, principal.authorities).apply {
-            details = linkedMapOf("auth_time" to now.toEpochSecond())
-        }
+        return LoginDetails.authentication(account.id, now.toInstant())
     }
 
     private fun updateAttempts(

@@ -1,6 +1,7 @@
 package com.github.teamjegl.auth.oauth
 
 import com.github.teamjegl.auth.account.AccountLogin
+import com.github.teamjegl.auth.account.LoginDetails
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.JWKSet
 import com.nimbusds.jose.jwk.KeyUse
@@ -227,11 +228,10 @@ class OAuthConfiguration {
             .claim("scope", scopes.sorted().joinToString(" "))
         if (!service) {
             val principal = requireNotNull(context.getPrincipal<org.springframework.security.core.Authentication>())
-            val details = principal.details as Map<*, *>
             claims
                 .subject(principal.name)
                 .claim("roles", principal.authorities.mapNotNull { it.authority?.removePrefix("ROLE_") })
-                .claim("auth_time", (details["auth_time"] as Number).toLong())
+                .claim("auth_time", LoginDetails.authTime(principal.details))
                 .claim("amr", listOf("pwd"))
                 .claim("sid", requireNotNull(context.authorization).id)
         } else {

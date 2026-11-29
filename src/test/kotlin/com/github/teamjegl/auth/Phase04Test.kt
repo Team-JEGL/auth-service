@@ -1,5 +1,6 @@
 package com.github.teamjegl.auth
 
+import com.github.teamjegl.auth.account.LoginDetails
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
 import com.nimbusds.jose.crypto.RSASSASigner
@@ -19,6 +20,11 @@ import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.mock.web.MockHttpSession
+import org.springframework.security.core.Authentication
+import org.springframework.security.oauth2.core.AuthorizationGrantType
+import org.springframework.security.oauth2.server.authorization.OAuth2Authorization
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity
 import org.springframework.test.context.DynamicPropertyRegistry
@@ -36,6 +42,7 @@ import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.security.Principal
 import java.time.Duration
 import java.time.Instant
 import java.util.Base64
@@ -51,6 +58,12 @@ class Phase04Test {
 
     @Autowired
     private lateinit var json: JsonMapper
+
+    @Autowired
+    private lateinit var authorizations: OAuth2AuthorizationService
+
+    @Autowired
+    private lateinit var clients: RegisteredClientRepository
 
     private lateinit var mvc: MockMvc
 
@@ -132,6 +145,29 @@ class Phase04Test {
             .isEqualTo(claims.getStringClaim("sid"))
         assertThat(refresh(old).first).isEqualTo(400)
         assertThat(refresh(replacement).first).isEqualTo(400)
+    }
+
+    @Test
+    fun `login authentication survives authorization persistence`() {
+        val authTime = Instant.ofEpochSecond(AUTH_TIME)
+        val principal = LoginDetails.authentication(UUID.randomUUID(), authTime)
+        val authorization =
+            OAuth2Authorization
+                .withRegisteredClient(requireNotNull(clients.findByClientId("web-bff")))
+                .id(UUID.randomUUID().toString())
+                .principalName(principal.name)
+                .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+                .authorizedScopes(setOf("openid", "user.profile:read"))
+                .attribute(Principal::class.java.name, principal)
+                .build()
+        authorizations.save(authorization)
+        val stored = requireNotNull(authorizations.findById(authorization.id))
+        val restored = requireNotNull(stored.getAttribute<Authentication>(Principal::class.java.name))
+        assertThat(restored.isAuthenticated).isTrue()
+        assertThat(restored.name).isEqualTo(principal.name)
+        assertThat(restored.authorities.map { it.authority }).containsExactly("ROLE_USER")
+        assertThat(LoginDetails.authTime(restored.details)).isEqualTo(AUTH_TIME)
+        authorizations.remove(stored)
     }
 
     @Test
@@ -292,6 +328,7 @@ class Phase04Test {
         private const val ISSUER = "https://auth.example.test"
         private const val REDIRECT = "https://bff.example.test/oauth/callback"
         private const val PASSWORD = "phase04 test password"
+        private const val AUTH_TIME = 1_795_000_000L
         private val verifier = "K".repeat(43)
         private val signingKey =
             RSAKeyGenerator(
