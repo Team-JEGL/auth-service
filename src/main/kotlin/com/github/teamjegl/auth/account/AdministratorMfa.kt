@@ -20,13 +20,32 @@ data class MfaPolicy(
     val challengeLifetime: Duration = Duration.ofMinutes(5),
     val maximumFailures: Int = 3,
     val lockDuration: Duration = Duration.ofMinutes(1),
+    val hardLockFailures: Int = 10,
+    val backoffMultiplier: Int = 2,
     val pastSteps: Int = 1,
     val recoveryCodeCount: Int = 8,
 ) {
     init {
         require(!challengeLifetime.isNegative && !challengeLifetime.isZero)
-        require(!lockDuration.isNegative && !lockDuration.isZero)
-        require(maximumFailures > 0 && pastSteps in 0..1 && recoveryCodeCount > 0)
+        require(lockDuration in Duration.ofMinutes(1)..Duration.ofHours(1))
+        require(maximumFailures in 1..3 && hardLockFailures in maximumFailures..10)
+        require(backoffMultiplier in 2..4 && pastSteps in 0..1 && recoveryCodeCount > 0)
+        require(requireNotNull(cooldownAfterFailure(hardLockFailures, MfaAction.RECOVER)) <= Duration.ofDays(1))
+    }
+
+    internal fun cooldownAfterFailure(
+        failures: Int,
+        action: MfaAction,
+    ): Duration? {
+        val hardLocked = failures >= hardLockFailures
+        if (hardLocked && action == MfaAction.VERIFY) return null
+        if (!hardLocked && failures % maximumFailures != 0) return null
+        val previousIntervals = (minOf(failures, hardLockFailures) - 1) / maximumFailures
+        var duration = lockDuration
+        repeat(previousIntervals) {
+            duration = duration.multipliedBy(backoffMultiplier.toLong())
+        }
+        return duration
     }
 }
 
@@ -82,8 +101,10 @@ internal class AdministratorMfa(
 
     fun enrollment(challenge: MfaChallenge): Enrollment? {
         val state = load(challenge) ?: return null
-        val seed = if (canEnroll(challenge, state)) decrypt(challenge, requireNotNull(challenge.seed)) else null
-        return Enrollment(seed, seed == null, state.recoveryRequired && !challenge.replacement)
+        val canEnroll = canEnroll(challenge, state)
+        val hardLocked = state.failures >= policy.hardLockFailures
+        val seed = if (canEnroll && !hardLocked) decrypt(challenge, requireNotNull(challenge.seed)) else null
+        return Enrollment(seed, !canEnroll, hardLocked || (state.recoveryRequired && !challenge.replacement))
     }
 
     fun submit(
@@ -95,17 +116,21 @@ internal class AdministratorMfa(
             transaction.execute {
                 val state = load(challenge, lock = true) ?: return@execute MfaResult.Expired
                 val now = clock.instant().atOffset(ZoneOffset.UTC)
-                if (state.lockedUntil?.isAfter(now) == true) return@execute MfaResult.Locked
+                if (state.lockedUntil?.isAfter(now) == true ||
+                    (action == MfaAction.VERIFY && state.failures >= policy.hardLockFailures)
+                ) {
+                    return@execute MfaResult.Locked
+                }
                 val result =
                     when (action) {
                         MfaAction.VERIFY -> verify(challenge, state, code, now.toInstant())
                         MfaAction.RECOVER -> recover(challenge, state, code)
                     }
                 if (result == null) {
-                    val failures = if (state.lockedUntil == null) state.failures + 1 else 1
-                    val lockUntil = if (failures >= policy.maximumFailures) now.plus(policy.lockDuration) else null
+                    val failures = if (state.failures == Int.MAX_VALUE) Int.MAX_VALUE else state.failures + 1
+                    val lockUntil = policy.cooldownAfterFailure(failures, action)?.let(now::plus)
                     attempts(challenge.account, failures, lockUntil)
-                    if (lockUntil == null) MfaResult.Invalid else MfaResult.Locked
+                    if (lockUntil != null || failures >= policy.hardLockFailures) MfaResult.Locked else MfaResult.Invalid
                 } else {
                     attempts(challenge.account, 0, null)
                     result

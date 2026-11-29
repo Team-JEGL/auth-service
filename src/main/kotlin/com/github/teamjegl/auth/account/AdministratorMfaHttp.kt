@@ -175,7 +175,11 @@ internal class AdministratorMfaHttp(
             if (enrollment.seed != null) {
                 append("<p>Add this key to your authenticator as a time-based, six-digit account.</p><code>${enrollment.seed}</code>")
             }
-            if (!enrollment.recoveryRequired) append(form(request, "verify", "Authenticator code"))
+            if (enrollment.recoveryRequired) {
+                append("<p>Authenticator verification is locked. A recovery code is required.</p>")
+            } else {
+                append(form(request, "verify", "Authenticator code"))
+            }
             if (enrollment.canRecover) append(form(request, "recover", "Recovery code"))
         }
 

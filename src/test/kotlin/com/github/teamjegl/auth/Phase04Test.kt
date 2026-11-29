@@ -282,6 +282,92 @@ class Phase04Test {
         assertThat(URI.create(requireNotNull(authorize(second).redirectedUrl)).path).isEqualTo("/login")
     }
 
+    @Test
+    fun `expired administrator cooldown retains failures and doubles subsequent waits`() {
+        val email = createAdministrator()
+        val session = login(email).second
+        repeat(3) { mfa(session, "verify", "wrong") }
+        assertThat(cooldownSeconds(email)).isBetween(55L, 60L)
+        expireMfaCooldown(email)
+
+        assertThat(mfa(session, "verify", "wrong").status).isEqualTo(401)
+        assertThat(mfaFailures(email)).isEqualTo(4)
+        assertThat(mfa(session, "verify", "wrong").status).isEqualTo(401)
+        assertThat(mfa(session, "verify", "wrong").status).isEqualTo(429)
+        assertThat(mfaFailures(email)).isEqualTo(6)
+        assertThat(cooldownSeconds(email)).isBetween(115L, 120L)
+    }
+
+    @Test
+    fun `hard lock requires recovery and paces invalid recovery codes`() {
+        val email = createAdministrator()
+        val browser = login(email).second
+        val code = totp(enrollmentSeed(browser), Instant.now().epochSecond / 30)
+        val enrollment = mfa(browser, "verify", code)
+        val recovery = requireNotNull(Regex("""<li>([A-Za-z0-9_-]+)</li>""").find(enrollment.contentAsString)).groupValues[1]
+
+        val pending = login(email).second
+        repeat(9) {
+            val response = mfa(pending, "verify", "wrong")
+            if ((it + 1) % 3 == 0) {
+                assertThat(response.status).isEqualTo(429)
+                expireMfaCooldown(email)
+            }
+        }
+        assertThat(mfa(pending, "verify", "wrong").status).isEqualTo(429)
+        assertThat(mfaFailures(email)).isEqualTo(10)
+        assertThat(mfa(login(email).second, "verify", code).status).isEqualTo(429)
+        assertThat(mfaFailures(email)).isEqualTo(10)
+
+        assertThat(mfa(pending, "recover", "invalid").status).isEqualTo(429)
+        assertThat(mfa(pending, "recover", recovery).status).isEqualTo(429)
+        assertThat(mfaFailures(email)).isEqualTo(11)
+        expireMfaCooldown(email)
+        assertThat(mfa(pending, "recover", recovery).status).isEqualTo(302)
+        assertThat(mfaFailures(email)).isZero()
+        assertLoginRequired(browser)
+        assertThat(mfa(pending, "verify", totp(enrollmentSeed(pending), Instant.now().epochSecond / 30)).status).isEqualTo(200)
+    }
+
+    @Test
+    fun `concurrent MFA failures cannot bypass the account cooldown`() {
+        val email = createAdministrator()
+        val first = login(email).second
+        val second = login(email).second
+        repeat(2) { mfa(first, "verify", "wrong") }
+        val start = java.util.concurrent.CyclicBarrier(2)
+        val results =
+            listOf(first, second).map { browser ->
+                java.util.concurrent.CompletableFuture.supplyAsync {
+                    start.await(10, TimeUnit.SECONDS)
+                    mfa(browser, "verify", "wrong").status
+                }
+            }
+        assertThat(results.map { it.get(10, TimeUnit.SECONDS) }).containsExactly(429, 429)
+        assertThat(mfaFailures(email)).isEqualTo(3)
+    }
+
+    private fun expireMfaCooldown(email: String) {
+        jdbc
+            .sql("update account set mfa_locked_until = current_timestamp - interval '1 second' where email = :email")
+            .param("email", email)
+            .update()
+    }
+
+    private fun mfaFailures(email: String): Int =
+        jdbc
+            .sql("select mfa_failures from account where email = :email")
+            .param("email", email)
+            .query(Int::class.javaObjectType)
+            .single()
+
+    private fun cooldownSeconds(email: String): Long =
+        jdbc
+            .sql("select floor(extract(epoch from mfa_locked_until - current_timestamp)) from account where email = :email")
+            .param("email", email)
+            .query(Long::class.javaObjectType)
+            .single()
+
     private fun createAdministrator(): String =
         createSessionAccount().also {
             jdbc.sql("update account set administrator = true where email = :email").param("email", it).update()
