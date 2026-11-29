@@ -202,7 +202,20 @@ class Phase04Test {
                 .response
         return requireNotNull(
             UriComponentsBuilder
-                .fromUriString(requireNotNull(result.redirectedUrl))
+                .fromUriString(
+                    requireNotNull(result.redirectedUrl) {
+                        // DIAGNOSTIC: remove after the authorize failure is understood. No secret values.
+                        val context =
+                            session.getAttribute("SPRING_SECURITY_CONTEXT")
+                                as? org.springframework.security.core.context.SecurityContext
+                        "authorize status=${result.status} error=${result.errorMessage} " +
+                            "wwwAuthenticate=${result.getHeader("WWW-Authenticate")} forwarded=${result.forwardedUrl} " +
+                            "authentication=${context?.authentication?.javaClass?.simpleName} " +
+                            "authenticated=${context?.authentication?.isAuthenticated} " +
+                            "authorities=${context?.authentication?.authorities?.map { it.authority }} " +
+                            "detailsType=${context?.authentication?.details?.javaClass?.simpleName}"
+                    },
+                )
                 .build()
                 .queryParams
                 .getFirst("code"),
