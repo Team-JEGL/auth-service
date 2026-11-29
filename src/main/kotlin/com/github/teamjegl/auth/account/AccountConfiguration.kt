@@ -15,7 +15,7 @@ import java.time.Clock
 import java.time.Duration
 
 @ConfigurationProperties("auth.account")
-class AccountPolicy(
+data class AccountPolicy(
     val minimumPasswordLength: Int,
     val verificationLifetime: Duration,
     val maximumFailures: Int,
