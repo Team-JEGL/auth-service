@@ -206,6 +206,27 @@ class Phase04Test {
         assertThat(refresh(other.get("refresh_token").asText()).first).isEqualTo(200)
     }
 
+    @Test
+    fun `session API distinguishes invalid audience and missing scope`() {
+        val (session) = newSession()
+        val wrongAudience = listSessionsWith(session, "openid user.profile:read")
+        assertSessionProblem(wrongAudience, 401, "AUTH_UNAUTHENTICATED")
+        assertThat(wrongAudience.getHeader("WWW-Authenticate")).contains("error=\"invalid_token\"").doesNotContain("audience")
+
+        val missingScope = listSessionsWith(session, "openid auth.account:read")
+        assertSessionProblem(missingScope, 403, "AUTH_INSUFFICIENT_SCOPE")
+        assertThat(missingScope.getHeader("WWW-Authenticate"))
+            .isEqualTo("Bearer error=\"insufficient_scope\", scope=\"auth.session:manage\"")
+    }
+
+    private fun listSessionsWith(
+        session: MockHttpSession,
+        scope: String,
+    ): MockHttpServletResponse {
+        val access = exchangeCode(issueCode(session, scope)).get("access_token").asText()
+        return mvc.perform(get("/api/v1/sessions").header("Authorization", "Bearer $access")).andReturn().response
+    }
+
     private fun assertSessionProblem(
         response: MockHttpServletResponse,
         status: Int,
@@ -429,7 +450,10 @@ class Phase04Test {
         return (result.response.redirectedUrl != "/login?error") to (result.request.getSession() as MockHttpSession)
     }
 
-    private fun issueCode(session: MockHttpSession): String {
+    private fun issueCode(
+        session: MockHttpSession,
+        scope: String = "openid auth.account:read auth.session:manage user.profile:read",
+    ): String {
         val challenge =
             Base64
                 .getUrlEncoder()
@@ -443,7 +467,7 @@ class Phase04Test {
                         .queryParam("response_type", "code")
                         .queryParam("client_id", "web-bff")
                         .queryParam("redirect_uri", REDIRECT)
-                        .queryParam("scope", "openid auth.account:read auth.session:manage user.profile:read")
+                        .queryParam("scope", scope)
                         .queryParam("state", UUID.randomUUID().toString())
                         .queryParam("code_challenge", challenge)
                         .queryParam("code_challenge_method", "S256"),

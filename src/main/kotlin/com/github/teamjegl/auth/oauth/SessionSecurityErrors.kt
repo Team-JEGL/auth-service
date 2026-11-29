@@ -3,10 +3,16 @@ package com.github.teamjegl.auth.oauth
 import com.github.teamjegl.auth.account.requestTraceId
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
+import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.security.access.AccessDeniedException
 import org.springframework.security.core.AuthenticationException
+import org.springframework.security.core.context.SecurityContextHolder
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException
+import org.springframework.security.oauth2.jwt.Jwt
+import org.springframework.security.oauth2.server.resource.InvalidBearerTokenException
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
 import org.springframework.security.oauth2.server.resource.web.BearerTokenAuthenticationEntryPoint
 import org.springframework.security.oauth2.server.resource.web.access.BearerTokenAccessDeniedHandler
 import org.springframework.security.web.AuthenticationEntryPoint
@@ -32,7 +38,13 @@ class SessionSecurityErrors(
         response: HttpServletResponse,
         exception: AuthenticationException,
     ) {
-        bearerEntryPoint.commence(request, response, exception)
+        val safeException =
+            if (isSessionRequest(request) && (exception as? OAuth2AuthenticationException)?.error?.errorCode == "invalid_token") {
+                InvalidBearerTokenException("The access token is invalid")
+            } else {
+                exception
+            }
+        bearerEntryPoint.commence(request, response, safeException)
         write(request, response, HttpStatus.UNAUTHORIZED, "AUTH_UNAUTHENTICATED")
     }
 
@@ -41,8 +53,28 @@ class SessionSecurityErrors(
         response: HttpServletResponse,
         exception: AccessDeniedException,
     ) {
-        bearerDeniedHandler.handle(request, response, exception)
-        write(request, response, HttpStatus.FORBIDDEN, "AUTH_FORBIDDEN")
+        if (!isSessionRequest(request)) {
+            bearerDeniedHandler.handle(request, response, exception)
+            return
+        }
+        val token = (SecurityContextHolder.getContext().authentication as? JwtAuthenticationToken)?.token
+        when {
+            token != null && !token.hasSessionAudience() -> {
+                commence(request, response, InvalidBearerTokenException("The access token is invalid"))
+            }
+
+            token != null && token.isSessionUser() && !token.hasSessionScope() -> {
+                response.status = HttpStatus.FORBIDDEN.value()
+                response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\", scope=\"$SESSION_SCOPE\"")
+                write(request, response, HttpStatus.FORBIDDEN, "AUTH_INSUFFICIENT_SCOPE")
+            }
+
+            else -> {
+                response.status = HttpStatus.FORBIDDEN.value()
+                response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer")
+                write(request, response, HttpStatus.FORBIDDEN, "AUTH_FORBIDDEN")
+            }
+        }
     }
 
     private fun write(
@@ -51,7 +83,7 @@ class SessionSecurityErrors(
         status: HttpStatus,
         code: String,
     ) {
-        if (matchers.none { it.matches(request) }) return
+        if (!isSessionRequest(request)) return
         response.contentType = MediaType.APPLICATION_PROBLEM_JSON_VALUE
         json.writeValue(
             response.outputStream,
@@ -65,4 +97,18 @@ class SessionSecurityErrors(
             ),
         )
     }
+
+    private fun isSessionRequest(request: HttpServletRequest): Boolean = matchers.any { it.matches(request) }
 }
+
+private const val SESSION_SCOPE = "auth.session:manage"
+
+internal fun Jwt?.canManageSessions(): Boolean = this != null && hasSessionAudience() && isSessionUser() && hasSessionScope()
+
+private fun Jwt.hasSessionAudience(): Boolean = "auth-service" in audience.orEmpty()
+
+private fun Jwt.isSessionUser(): Boolean =
+    !subject.isNullOrBlank() && subject != getClaimAsString("client_id") && hasClaim("roles") &&
+        !getClaimAsString("sid").isNullOrBlank()
+
+private fun Jwt.hasSessionScope(): Boolean = SESSION_SCOPE in getClaimAsString("scope").orEmpty().split(' ')

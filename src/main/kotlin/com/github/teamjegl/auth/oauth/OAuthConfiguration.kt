@@ -142,11 +142,6 @@ class OAuthConfiguration {
             "auth-service" in audience.orEmpty() && !hasClaim("roles") &&
             getClaimAsString("scope").orEmpty().split(' ').contains("auth.account:register")
 
-    private fun Jwt?.canManageSessions(): Boolean =
-        this != null && !subject.isNullOrBlank() && subject != getClaimAsString("client_id") && hasClaim("roles") &&
-            !getClaimAsString("sid").isNullOrBlank() && "auth-service" in audience.orEmpty() &&
-            getClaimAsString("scope").orEmpty().split(' ').contains("auth.session:manage")
-
     @Bean
     @Order(3)
     fun login(
