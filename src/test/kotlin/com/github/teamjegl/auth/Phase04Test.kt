@@ -14,10 +14,13 @@ import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.common.serialization.StringDeserializer
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.clearInvocations
+import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockingDetails
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -28,8 +31,10 @@ import org.springframework.security.core.Authentication
 import org.springframework.security.core.authority.FactorGrantedAuthority
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.security.oauth2.core.AuthorizationGrantType
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService
+import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity
@@ -58,6 +63,7 @@ import java.time.Instant
 import java.util.Base64
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -74,7 +80,7 @@ class Phase04Test {
     @Autowired
     private lateinit var json: JsonMapper
 
-    @Autowired
+    @MockitoSpyBean
     private lateinit var authorizations: OAuth2AuthorizationService
 
     @Autowired
@@ -225,16 +231,51 @@ class Phase04Test {
         assertThat(rotated.first).isEqualTo(200)
         val access = json.readTree(rotated.second).get("access_token").asText()
         assertThat(signedClaims(access).getStringClaim("sid")).isEqualTo(sid)
+        val pendingFirst = issueCode(firstBrowser)
+        val pendingSecond = issueCode(secondBrowser)
 
         assertThat(revoke("/api/v1/sessions/$sid", access)).isEqualTo(204)
+        assertCodeRejected(exchangeCodeResponse(pendingFirst))
         assertLoginRequired(firstBrowser)
         assertThat(issueCode(secondBrowser)).isNotBlank()
 
         assertThat(revoke("/api/v1/sessions", secondTokens.get("access_token").asText())).isEqualTo(204)
+        assertCodeRejected(exchangeCodeResponse(pendingSecond))
         assertLoginRequired(secondBrowser)
         assertLoginRequired(unissued.second)
         assertThat(issueCode(otherBrowser)).isNotBlank()
         assertThat(issueCode(login(email).second)).isNotBlank()
+    }
+
+    @Test
+    fun `code exchange cannot save tokens after concurrent session revocation commits`() {
+        val (browser, tokens) = newSession()
+        val access = tokens.get("access_token").asText()
+        val sid = signedClaims(access).getStringClaim("sid")
+        val code = issueCode(browser)
+        val pending = requireNotNull(authorizations.findByToken(code, OAuth2TokenType("code")))
+        val saving = CountDownLatch(1)
+        val revoked = CountDownLatch(1)
+        doAnswer { invocation ->
+            val authorization = invocation.getArgument<OAuth2Authorization>(0)
+            if (authorization.id == pending.id && authorization.accessToken != null) {
+                saving.countDown()
+                check(revoked.await(10, TimeUnit.SECONDS))
+            }
+            invocation.callRealMethod()
+        }.`when`(authorizations).save(any(OAuth2Authorization::class.java) ?: pending)
+
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val exchange = worker.submit<Pair<Int, String>> { exchangeCodeResponse(code) }
+            assertThat(saving.await(10, TimeUnit.SECONDS)).isTrue()
+            assertThat(revoke("/api/v1/sessions/$sid", access)).isEqualTo(204)
+            revoked.countDown()
+            assertCodeRejected(exchange.get(10, TimeUnit.SECONDS))
+        } finally {
+            revoked.countDown()
+            worker.shutdownNow()
+        }
     }
 
     @Test
@@ -633,16 +674,11 @@ class Phase04Test {
     @Test
     fun `login authentication survives authorization persistence`() {
         val authTime = Instant.ofEpochSecond(AUTH_TIME)
-        val principal = LoginDetails.authentication(UUID.randomUUID(), authTime)
-        val authorization =
-            OAuth2Authorization
-                .withRegisteredClient(requireNotNull(clients.findByClientId("web-bff")))
-                .id(UUID.randomUUID().toString())
-                .principalName(principal.name)
-                .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
-                .authorizedScopes(setOf("openid", "user.profile:read"))
-                .attribute(Principal::class.java.name, principal)
-                .build()
+        val email = createSessionAccount()
+        val account =
+            jdbc.sql("select id from account where email = :email").param("email", email).query(UUID::class.java).single()
+        val principal = LoginDetails.open(jdbc, account, authTime)
+        val authorization = userAuthorization(principal)
         authorizations.save(authorization)
         val stored = requireNotNull(authorizations.findById(authorization.id))
         val restored = requireNotNull(stored.getAttribute<Authentication>(Principal::class.java.name))
@@ -655,6 +691,27 @@ class Phase04Test {
         assertThat(LoginDetails.authTime(restored.details)).isEqualTo(AUTH_TIME)
         authorizations.remove(stored)
     }
+
+    @Test
+    fun `user authorization without an OP login ID is rejected at save`() {
+        val principal = LoginDetails.authentication(UUID.randomUUID(), Instant.ofEpochSecond(AUTH_TIME))
+        val authorization = userAuthorization(principal)
+        assertThatThrownBy { authorizations.save(authorization) }
+            .isInstanceOfSatisfying(OAuth2AuthenticationException::class.java) { failure ->
+                assertThat(failure.error.errorCode).isEqualTo("invalid_grant")
+            }
+        assertThat(authorizations.findById(authorization.id)).isNull()
+    }
+
+    private fun userAuthorization(principal: Authentication): OAuth2Authorization =
+        OAuth2Authorization
+            .withRegisteredClient(requireNotNull(clients.findByClientId("web-bff")))
+            .id(UUID.randomUUID().toString())
+            .principalName(principal.name)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+            .authorizedScopes(setOf("openid", "user.profile:read"))
+            .attribute(Principal::class.java.name, principal)
+            .build()
 
     @Test
     fun `bound service credential cannot request delegated scopes`() {
@@ -742,13 +799,23 @@ class Phase04Test {
     }
 
     private fun exchangeCode(code: String): tools.jackson.databind.JsonNode {
-        val response =
-            tokenRequest(
-                "authorization_code",
-                mapOf("code" to code, "redirect_uri" to REDIRECT, "code_verifier" to verifier),
-            )
+        val response = exchangeCodeResponse(code)
         assertThat(response.first).isEqualTo(200)
         return json.readTree(response.second)
+    }
+
+    private fun exchangeCodeResponse(code: String): Pair<Int, String> =
+        tokenRequest(
+            "authorization_code",
+            mapOf("code" to code, "redirect_uri" to REDIRECT, "code_verifier" to verifier),
+        )
+
+    private fun assertCodeRejected(response: Pair<Int, String>) {
+        assertThat(response.first).isEqualTo(400)
+        val body = json.readTree(response.second)
+        assertThat(body.get("error").asText()).isEqualTo("invalid_grant")
+        assertThat(body.has("access_token")).isFalse()
+        assertThat(body.has("refresh_token")).isFalse()
     }
 
     private fun refresh(token: String) = tokenRequest("refresh_token", mapOf("refresh_token" to token))
