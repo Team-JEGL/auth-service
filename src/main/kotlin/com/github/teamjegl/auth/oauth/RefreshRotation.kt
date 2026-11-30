@@ -62,10 +62,13 @@ class AuthorizationPersistence {
             override fun save(authorization: OAuth2Authorization) {
                 transaction.executeWithoutResult {
                     val opLoginId =
-                        if (authorization.accessToken == null) {
+                        if (authorization.authorizationGrantType == AuthorizationGrantType.AUTHORIZATION_CODE &&
+                            authorization.accessToken == null
+                        ) {
                             authorization
                                 .getAttribute<Authentication>(Principal::class.java.name)
                                 ?.let { LoginDetails.opLoginId(it.details) }
+                                ?: throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT)
                         } else {
                             null
                         }
