@@ -58,7 +58,7 @@ class AccountConfiguration {
     @Bean
     fun verificationCipher(
         @Value("\${auth.account.verification-outbox-key}") encodedKey: String,
-    ) = VerificationCipher(encodedKey)
+    ) = SecretCipher(encodedKey)
 
     @Bean
     fun accounts(

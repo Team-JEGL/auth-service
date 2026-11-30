@@ -22,3 +22,14 @@ Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka�
 - `auth.session:manage` 권한과 `auth-service` audience가 있는 사용자 토큰으로 `GET /api/v1/sessions`, `DELETE /api/v1/sessions/{sessionId}`, `DELETE /api/v1/sessions`를 호출합니다. 폐기된 세션은 갱신할 수 없으며, 이미 발급한 JWT는 하위 Resource Server에서 만료까지 유효할 수 있습니다.
 - OIDC 로그아웃은 Discovery의 `end_session_endpoint`를 사용합니다. RP가 `id_token_hint`를 제공하는 경우 `auth.oauth.clients[].post-logout-redirect-uri`에 등록된 HTTPS URI로만 돌아갈 수 있습니다. URI 값은 환경에서 지정합니다.
 - web-bff는 현재 브라우저에 토큰을 전달하지 않도록 `id_token_hint` 없이 로그아웃을 요청합니다. Spring Security의 OP는 이 요청에 힌트를 요구하므로 BFF와 OP 간 로그아웃 확인 흐름은 후속 작업입니다. Back-Channel Logout 전파는 D-C19 결정 이후 적용합니다.
+
+## 관리자 MFA 브라우저 계약
+
+- `POST /login`에서 활성 관리자 계정의 비밀번호가 확인되면 서버는 짧은 수명의 인증 대기 상태를 브라우저 세션에 저장하고 `/login/mfa`로 이동시킵니다. 이 상태로는 OP 로그인 또는 OAuth 인가를 완료할 수 없습니다. 이 화면은 최초 등록 시 인증 앱에 직접 입력할 Base32 키를 표시합니다.
+- `GET /login/mfa`는 등록 또는 확인 화면을 표시합니다. `POST /login/mfa`는 동일 브라우저의 세션 및 CSRF 토큰과 폼 필드 `action`(`verify` 또는 `recover`), `code`를 받습니다. 챌린지가 없거나 만료됐으면 로그인으로 돌아갑니다. 확인 실패는 401, 계정 단위 시도 제한은 429입니다. 응답은 캐시하지 않습니다.
+- 첫 TOTP 검증이 성공하면 관리자 OP 세션을 열고 일회용 복구 코드 목록을 한 번 표시합니다. 등록된 관리자의 다음 로그인에서는 TOTP를 검증한 뒤 저장된 인가 요청으로 돌아갑니다. 사용자 토큰의 `amr`는 관리자 MFA 성공 시 `["pwd","otp","mfa"]`입니다.
+- 기기 분실 시 비밀번호 확인 후 복구 코드를 제출합니다. 서버는 복구 코드를 한 번만 소비하고, 같은 트랜잭션에서 이전 TOTP와 OP 세션 및 OAuth 갱신 권한을 폐기합니다. 새 TOTP 검증까지 관리자 세션을 발급하지 않습니다. 중단된 등록을 다른 브라우저에서 다시 시작하려면 비밀번호와 남아 있는 복구 코드가 필요합니다. 새 등록을 마치면 이전 복구 코드는 모두 폐기됩니다. 이미 발급된 자체 검증형 Access JWT의 만료는 기존 세션 정책을 따릅니다.
+- `auth.mfa.encryption-key`(`AUTH_MFA_ENCRYPTION_KEY`)는 비밀 저장소에서 주입하는 별도의 Base64 인코딩 32바이트 AES 키입니다. 동일 환경의 인스턴스에서 같은 키를 사용합니다. 누락 시 관리자 MFA가 503으로 실패합니다. TOTP 키는 계정에 결합해 AES-GCM으로 암호화하며 복구 코드는 SHA-256 해시만 저장합니다. TOTP 키와 복구 코드가 포함되는 응답 및 코드 입력 요청 본문은 로깅 대상에서 제외합니다.
+- `auth.mfa.challenge-lifetime` 기본값 `5m`, `maximum-failures` `3`, `lock-duration` `1m`, `hard-lock-failures` `10`, `backoff-multiplier` `2`, `past-steps` `1`(지원 범위 0~1), `recovery-code-count` `8`을 환경에서 설정할 수 있습니다. TOTP는 SHA-1, 6자리, 30초 간격을 사용합니다. 동일 계정에서 이미 수락한 시간 구간은 다시 수락하지 않습니다.
+- MFA 오답 횟수는 계정 단위로 누적되며 대기 만료 후에도 유지됩니다. 기본 정책은 3회마다 1분, 2분, 4분 대기하며, 10회부터 TOTP 입력을 차단합니다. 복구 코드에도 같은 대기를 적용하고, 하드 잠금 상태의 복구 오답마다 추가 대기(기본 8분)를 적용합니다. 유효한 TOTP 검증 또는 복구 코드 소비가 성공하면 실패 횟수가 초기화됩니다. `maximum-failures`는 1~3, `hard-lock-failures`는 `maximum-failures` 이상 10 이하, `lock-duration`은 1분~1시간, `backoff-multiplier`는 2~4이며 계산된 최장 대기는 1일 이하만 허용합니다. 최초 등록 전 또는 복구 코드 소진 후 하드 잠금된 계정은 셀프서비스로 복구할 수 없으며 운영 재설정 절차는 후속 작업입니다.
+- V6의 `account.administrator`는 로그인 시 기존 관리자 여부를 확인하기 위한 데이터 필드이며 기존 계정은 기본값 `false`를 사용합니다. 관리자 역할 부여 및 기존 세션을 함께 폐기하는 역할 변경 절차는 후속 작업입니다. 관리자 API 권한 매핑(D-B16)은 Phase 11에서 다룹니다.

@@ -1,6 +1,7 @@
 package com.github.teamjegl.auth.oauth
 
 import com.github.teamjegl.auth.account.AccountLogin
+import com.github.teamjegl.auth.account.AdministratorMfaHttp
 import com.github.teamjegl.auth.account.LoginDetails
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.JWKSet
@@ -149,20 +150,22 @@ class OAuthConfiguration {
 
     @Bean
     @Order(3)
-    fun login(
+    internal fun login(
         http: HttpSecurity,
         provider: AccountLogin,
+        mfaHttp: AdministratorMfaHttp,
     ): SecurityFilterChain =
         http
             .authenticationProvider(provider)
             .authorizeHttpRequests {
                 it
-                    .requestMatchers("/login", "/error")
+                    .requestMatchers("/login", "/login/mfa", "/error")
                     .permitAll()
                     .anyRequest()
                     .denyAll()
-            }.formLogin(withDefaults())
-            .build()
+            }.formLogin {
+                it.failureUrl("/login?error").successHandler(mfaHttp::passwordSucceeded).failureHandler(mfaHttp::passwordFailed)
+            }.build()
 
     @Bean
     fun authorizationServerSettings(policy: OAuthPolicy): AuthorizationServerSettings {
@@ -272,7 +275,7 @@ class OAuthConfiguration {
                 .subject(principal.name)
                 .claim("roles", roles)
                 .claim("auth_time", authTime)
-                .claim("amr", listOf("pwd"))
+                .claim("amr", if (LoginDetails.completedMfa(principal.details)) listOf("pwd", "otp", "mfa") else listOf("pwd"))
                 .claim("sid", sessions.idFor(requireNotNull(context.authorization).id).toString())
         } else {
             claims.subject(client)

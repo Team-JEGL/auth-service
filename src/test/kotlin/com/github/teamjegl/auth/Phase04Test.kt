@@ -58,10 +58,14 @@ import java.time.Instant
 import java.util.Base64
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+// Keep the authorization flows in one integration fixture so they share PostgreSQL and Kafka.
+@Suppress("LargeClass")
 @SpringBootTest
 class Phase04Test {
     @Autowired
@@ -231,6 +235,199 @@ class Phase04Test {
         assertLoginRequired(unissued.second)
         assertThat(issueCode(otherBrowser)).isNotBlank()
         assertThat(issueCode(login(email).second)).isNotBlank()
+    }
+
+    @Test
+    fun `administrator enrollment and recovery require TOTP and revoke prior sessions`() {
+        val email = createAdministrator()
+        val first = login(email).second
+        assertThat(URI.create(requireNotNull(authorize(first).redirectedUrl)).path).isEqualTo("/login")
+        val seed = enrollmentSeed(first)
+        val initialCode = totp(seed, Instant.now().epochSecond / 30)
+        val enrollment = mfa(first, "verify", initialCode)
+        assertThat(enrollment.status).isEqualTo(200)
+        val recovery = requireNotNull(Regex("""<li>([A-Za-z0-9_-]+)</li>""").find(enrollment.contentAsString)).groupValues[1]
+        val tokens = exchangeCode(issueCode(first))
+        val claims = signedClaims(tokens.get("access_token").asText())
+        assertThat(claims.getStringListClaim("amr")).containsExactly("pwd", "otp", "mfa")
+        assertThat(claims.getStringListClaim("roles")).contains("ADMIN")
+
+        val pending = login(email).second
+        assertThat(mfa(pending, "verify", initialCode).status).isEqualTo(401)
+        assertThat(mfa(pending, "recover", recovery).status).isEqualTo(302)
+        assertLoginRequired(first)
+        assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(400)
+        assertThat(URI.create(requireNotNull(authorize(pending).redirectedUrl)).path).isEqualTo("/login")
+
+        val passwordOnly = login(email).second
+        assertThat(mfa(passwordOnly, "recover", recovery).status).isEqualTo(401)
+        assertThat(mfa(passwordOnly, "verify", initialCode).status).isEqualTo(401)
+        assertThat(URI.create(requireNotNull(authorize(passwordOnly).redirectedUrl)).path).isEqualTo("/login")
+
+        val replacement = enrollmentSeed(pending)
+        assertThat(replacement).isNotEqualTo(seed)
+        assertThat(mfa(pending, "verify", totp(replacement, Instant.now().epochSecond / 30)).status).isEqualTo(200)
+        assertThat(issueCode(pending)).isNotBlank()
+        assertThat(mfa(login(email).second, "recover", recovery).status).isEqualTo(401)
+    }
+
+    @Test
+    fun `administrator second factor limits attempts across browser sessions`() {
+        val email = createAdministrator()
+        val first = login(email).second
+        val seed = enrollmentSeed(first)
+        repeat(3) { assertThat(mfa(first, "verify", "wrong").status).isEqualTo(if (it == 2) 429 else 401) }
+        val second = login(email).second
+        val currentSeed = enrollmentSeed(second)
+        assertThat(currentSeed).isNotEqualTo(seed)
+        assertThat(mfa(second, "verify", totp(currentSeed, Instant.now().epochSecond / 30)).status).isEqualTo(429)
+        assertThat(URI.create(requireNotNull(authorize(second).redirectedUrl)).path).isEqualTo("/login")
+    }
+
+    @Test
+    fun `expired administrator cooldown retains failures and doubles subsequent waits`() {
+        val email = createAdministrator()
+        val session = login(email).second
+        repeat(3) { mfa(session, "verify", "wrong") }
+        assertThat(cooldownSeconds(email)).isBetween(55L, 60L)
+        expireMfaCooldown(email)
+
+        assertThat(mfa(session, "verify", "wrong").status).isEqualTo(401)
+        assertThat(mfaFailures(email)).isEqualTo(4)
+        assertThat(mfa(session, "verify", "wrong").status).isEqualTo(401)
+        assertThat(mfa(session, "verify", "wrong").status).isEqualTo(429)
+        assertThat(mfaFailures(email)).isEqualTo(6)
+        assertThat(cooldownSeconds(email)).isBetween(115L, 120L)
+    }
+
+    @Test
+    fun `hard lock requires recovery and paces invalid recovery codes`() {
+        val email = createAdministrator()
+        val browser = login(email).second
+        val code = totp(enrollmentSeed(browser), Instant.now().epochSecond / 30)
+        val enrollment = mfa(browser, "verify", code)
+        val recovery = requireNotNull(Regex("""<li>([A-Za-z0-9_-]+)</li>""").find(enrollment.contentAsString)).groupValues[1]
+
+        val pending = login(email).second
+        repeat(9) {
+            val response = mfa(pending, "verify", "wrong")
+            if ((it + 1) % 3 == 0) {
+                assertThat(response.status).isEqualTo(429)
+                expireMfaCooldown(email)
+            }
+        }
+        assertThat(mfa(pending, "verify", "wrong").status).isEqualTo(429)
+        assertThat(mfaFailures(email)).isEqualTo(10)
+        assertThat(mfa(login(email).second, "verify", code).status).isEqualTo(429)
+        assertThat(mfaFailures(email)).isEqualTo(10)
+
+        assertThat(mfa(pending, "recover", "invalid").status).isEqualTo(429)
+        assertThat(mfa(pending, "recover", recovery).status).isEqualTo(429)
+        assertThat(mfaFailures(email)).isEqualTo(11)
+        expireMfaCooldown(email)
+        assertThat(mfa(pending, "recover", recovery).status).isEqualTo(302)
+        assertThat(mfaFailures(email)).isZero()
+        assertLoginRequired(browser)
+        assertThat(mfa(pending, "verify", totp(enrollmentSeed(pending), Instant.now().epochSecond / 30)).status).isEqualTo(200)
+    }
+
+    @Test
+    fun `concurrent MFA failures cannot bypass the account cooldown`() {
+        val email = createAdministrator()
+        val first = login(email).second
+        val second = login(email).second
+        repeat(2) { mfa(first, "verify", "wrong") }
+        val start = CyclicBarrier(2)
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val results =
+                listOf(first, second).map { browser ->
+                    workers.submit<Int> {
+                        start.await(10, TimeUnit.SECONDS)
+                        mfa(browser, "verify", "wrong").status
+                    }
+                }
+            assertThat(results.map { it.get(10, TimeUnit.SECONDS) }).containsExactly(429, 429)
+        } finally {
+            workers.shutdownNow()
+        }
+        assertThat(mfaFailures(email)).isEqualTo(3)
+    }
+
+    private fun expireMfaCooldown(email: String) {
+        jdbc
+            .sql("update account set mfa_locked_until = current_timestamp - interval '1 second' where email = :email")
+            .param("email", email)
+            .update()
+    }
+
+    private fun mfaFailures(email: String): Int =
+        jdbc
+            .sql("select mfa_failures from account where email = :email")
+            .param("email", email)
+            .query(Int::class.javaObjectType)
+            .single()
+
+    private fun cooldownSeconds(email: String): Long =
+        jdbc
+            .sql("select floor(extract(epoch from mfa_locked_until - current_timestamp)) from account where email = :email")
+            .param("email", email)
+            .query(Long::class.javaObjectType)
+            .single()
+
+    private fun createAdministrator(): String =
+        createSessionAccount().also {
+            jdbc.sql("update account set administrator = true where email = :email").param("email", it).update()
+        }
+
+    private fun enrollmentSeed(session: MockHttpSession): String {
+        val response = mvc.perform(get("/login/mfa").session(session)).andReturn().response
+        assertThat(response.getHeader("Cache-Control")).contains("no-store")
+        return requireNotNull(Regex("""<code>([A-Z2-7]+)</code>""").find(response.contentAsString)).groupValues[1]
+    }
+
+    private fun mfa(
+        session: MockHttpSession,
+        action: String,
+        code: String,
+    ): MockHttpServletResponse =
+        mvc
+            .perform(
+                post("/login/mfa")
+                    .session(session)
+                    .with(csrf())
+                    .param("action", action)
+                    .param("code", code),
+            ).andReturn()
+            .response
+
+    @Suppress("MagicNumber")
+    private fun totp(
+        seed: String,
+        counter: Long,
+    ): String {
+        val bytes =
+            seed
+                .chunked(8)
+                .flatMap { part ->
+                    val bits = part.map { "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(it).toString(2).padStart(5, '0') }.joinToString("")
+                    bits.chunked(8).map { it.toInt(2).toByte() }
+                }.toByteArray()
+        val mac = javax.crypto.Mac.getInstance("HmacSHA1")
+        mac.init(javax.crypto.spec.SecretKeySpec(bytes, "HmacSHA1"))
+        val digest =
+            mac.doFinal(
+                java.nio.ByteBuffer
+                    .allocate(8)
+                    .putLong(counter)
+                    .array(),
+            )
+        val offset = digest.last().toInt() and 15
+        val number =
+            java.nio.ByteBuffer
+                .wrap(digest, offset, 4)
+                .int and Int.MAX_VALUE
+        return (number % 1_000_000).toString().padStart(6, '0')
     }
 
     private fun assertLoginRequired(session: MockHttpSession) {
@@ -689,6 +886,7 @@ class Phase04Test {
                 "spring.datasource.password" to postgres.password,
                 "spring.kafka.bootstrap-servers" to kafka.bootstrapServers,
                 "auth.oauth.issuer" to ISSUER,
+                "auth.mfa.encryption-key" to Base64.getEncoder().encodeToString(SecureRandom().generateSeed(32)),
                 "auth.oauth.signing-jwk" to keyFile.toString(),
                 "auth.oauth.clients[0].id" to "web-bff",
                 "auth.oauth.clients[0].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
