@@ -676,7 +676,11 @@ class Phase04Test {
         val authTime = Instant.ofEpochSecond(AUTH_TIME)
         val email = createSessionAccount()
         val account =
-            jdbc.sql("select id from account where email = :email").param("email", email).query(UUID::class.java).single()
+            jdbc
+                .sql("select id from account where email = :email")
+                .param("email", email)
+                .query(UUID::class.java)
+                .single()
         val principal = LoginDetails.open(jdbc, account, authTime)
         val authorization = userAuthorization(principal)
         authorizations.save(authorization)
