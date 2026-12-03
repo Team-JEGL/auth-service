@@ -21,15 +21,16 @@ class OidcSessionLogout(
         object : AuthenticationProvider by delegate {
             override fun authenticate(authentication: Authentication): Authentication? {
                 val request = authentication as OidcLogoutAuthenticationToken
+                if (!request.isPrincipalAuthenticated) return delegate.authenticate(request)
                 val hint = sessions.findLogoutSession(request.idTokenHint)
-                if (hint == null || !hint.hasStableIdTokenSid || !request.isPrincipalAuthenticated) {
+                if (hint == null || !hint.hasStableIdTokenSid) {
                     return delegate.authenticate(request)
                 }
 
                 val browser = request.principal as Authentication
                 // New ID tokens carry the persistent grant sid. Bind the browser through the stored OP login
                 // instead of asking Spring to compare that sid with a hash of the servlet session ID.
-                if (browser.name != hint.owner || hint.opLogin == null || LoginDetails.opLoginId(browser.details) != hint.opLogin) {
+                if (!hint.belongsTo(browser)) {
                     throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_TOKEN)
                 }
                 return delegate.authenticate(
@@ -51,10 +52,17 @@ class OidcSessionLogout(
         authentication: Authentication,
     ) {
         val logout = authentication as OidcLogoutAuthenticationToken
-        logout.idToken
-            ?.tokenValue
-            ?.let(sessions::findLogoutSession)
-            ?.let { sessions.revoke(it.owner, it.sid) }
+        if (logout.isPrincipalAuthenticated) {
+            val browser = logout.principal as Authentication
+            logout.idToken
+                ?.tokenValue
+                ?.let(sessions::findLogoutSession)
+                ?.takeIf { it.belongsTo(browser) }
+                ?.let { sessions.revoke(it.owner, it.sid) }
+        }
         successHandler.onAuthenticationSuccess(request, response, authentication)
     }
+
+    private fun LogoutSession.belongsTo(browser: Authentication): Boolean =
+        owner == browser.name && opLogin != null && opLogin == LoginDetails.opLoginId(browser.details)
 }

@@ -9,6 +9,7 @@ import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.DisposableBean
 import org.springframework.context.ApplicationEventPublisher
 import org.springframework.http.MediaType
 import org.springframework.http.client.JdkClientHttpRequestFactory
@@ -17,12 +18,16 @@ import org.springframework.stereotype.Component
 import org.springframework.transaction.event.TransactionalEventListener
 import org.springframework.util.LinkedMultiValueMap
 import org.springframework.web.client.RestClient
-import org.springframework.web.client.RestClientException
+import java.net.URI
 import java.net.http.HttpClient
 import java.time.Duration
 import java.time.Instant
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 internal data class RevokedSession(
     val sid: UUID,
@@ -33,7 +38,20 @@ internal data class RevokedSession(
 class BackChannelLogout(
     private val policy: OAuthPolicy,
     private val key: RSAKey,
-) {
+) : DisposableBean {
+    private val delivery =
+        ThreadPoolExecutor(
+            2,
+            2,
+            0,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(128),
+            Thread
+                .ofPlatform()
+                .daemon()
+                .name("backchannel-logout-", 0)
+                .factory(),
+        )
     private val destinations = policy.clients.mapNotNull { client -> client.backChannelLogoutUri?.let { client.id to it } }.toMap()
     private val http =
         RestClient
@@ -48,6 +66,21 @@ class BackChannelLogout(
     internal fun send(session: RevokedSession) {
         val uri = destinations[session.clientId] ?: return
         try {
+            delivery.execute { deliver(session, uri) }
+        } catch (_: RejectedExecutionException) {
+            logger.warn("Back-channel logout delivery queue did not accept a session")
+        }
+    }
+
+    override fun destroy() {
+        delivery.shutdown()
+    }
+
+    private fun deliver(
+        session: RevokedSession,
+        uri: URI,
+    ) {
+        try {
             val form = LinkedMultiValueMap<String, String>().apply { add("logout_token", logoutToken(session)) }
             val status =
                 http
@@ -59,10 +92,10 @@ class BackChannelLogout(
                     .toBodilessEntity()
                     .statusCode
             if (!status.is2xxSuccessful) logger.warn("Back-channel logout delivery was not accepted")
-        } catch (_: RestClientException) {
-            logger.warn("Back-channel logout delivery failed")
         } catch (_: JOSEException) {
             logger.error("Back-channel logout token signing failed")
+        } catch (_: RuntimeException) {
+            logger.warn("Back-channel logout delivery failed")
         }
     }
 

@@ -29,17 +29,17 @@ class BackChannelLogoutTest {
             }
         }
         server.start()
+        val key = RSAKeyGenerator(2048).keyID("test-signing").generate()
+        val issuer = URI("https://auth.example.test")
+        val client =
+            OAuthPolicy.Client(
+                id = "web-bff",
+                jwksUri = URI("https://bff.example.test/jwks"),
+                redirectUri = URI("https://bff.example.test/callback"),
+                backChannelLogoutUri = URI("http://127.0.0.1:${server.address.port}/api/v1/auth/backchannel-logout"),
+            )
+        val logout = BackChannelLogout(OAuthPolicy(issuer, Path.of("unused"), listOf(client)), key)
         try {
-            val key = RSAKeyGenerator(2048).keyID("test-signing").generate()
-            val issuer = URI("https://auth.example.test")
-            val client =
-                OAuthPolicy.Client(
-                    id = "web-bff",
-                    jwksUri = URI("https://bff.example.test/jwks"),
-                    redirectUri = URI("https://bff.example.test/callback"),
-                    backChannelLogoutUri = URI("http://127.0.0.1:${server.address.port}/api/v1/auth/backchannel-logout"),
-                )
-            val logout = BackChannelLogout(OAuthPolicy(issuer, Path.of("unused"), listOf(client)), key)
             val sid = UUID.randomUUID()
             logout.send(RevokedSession(sid, client.id))
 
@@ -62,6 +62,7 @@ class BackChannelLogoutTest {
                 .containsEntry("http://schemas.openid.net/event/backchannel-logout", emptyMap<String, String>())
             assertThat(Duration.between(claims.issueTime.toInstant(), claims.expirationTime.toInstant())).isEqualTo(Duration.ofMinutes(2))
         } finally {
+            logout.destroy()
             server.stop(0)
         }
     }

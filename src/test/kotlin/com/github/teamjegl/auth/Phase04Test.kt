@@ -2,6 +2,7 @@ package com.github.teamjegl.auth
 
 import com.github.teamjegl.auth.account.LoginDetails
 import com.github.teamjegl.auth.oauth.BackChannelLogout
+import com.github.teamjegl.auth.oauth.LoginSessions
 import com.github.teamjegl.auth.oauth.RevokedSession
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
@@ -24,6 +25,7 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockingDetails
+import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -49,6 +51,7 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delet
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
+import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.web.context.WebApplicationContext
 import org.springframework.web.util.UriComponentsBuilder
 import org.testcontainers.kafka.KafkaContainer
@@ -98,6 +101,12 @@ class Phase04Test {
 
     @MockitoSpyBean
     private lateinit var backChannelLogout: BackChannelLogout
+
+    @Autowired
+    private lateinit var loginSessions: LoginSessions
+
+    @Autowired
+    private lateinit var transaction: TransactionTemplate
 
     private lateinit var mvc: MockMvc
 
@@ -230,6 +239,20 @@ class Phase04Test {
         verify(backChannelLogout).send(RevokedSession(UUID.fromString(signedClaims(secondAccess).getStringClaim("sid")), "web-bff"))
         assertThat(refresh(second.get("refresh_token").asText()).first).isEqualTo(400)
         assertThat(refresh(other.get("refresh_token").asText()).first).isEqualTo(200)
+    }
+
+    @Test
+    fun `a rolled back session revocation leaves the session active without notifying the client`() {
+        val (_, tokens) = newSession()
+        val claims = signedClaims(tokens.get("access_token").asText())
+        val sid = UUID.fromString(claims.getStringClaim("sid"))
+        transaction.executeWithoutResult {
+            assertThat(loginSessions.revoke(claims.subject, sid)).isTrue()
+            it.setRollbackOnly()
+        }
+
+        verify(backChannelLogout, never()).send(RevokedSession(sid, "web-bff"))
+        assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(200)
     }
 
     @Test
@@ -590,6 +613,25 @@ class Phase04Test {
         assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(400)
         val sid = UUID.fromString(signedClaims(tokens.get("access_token").asText()).getStringClaim("sid"))
         verify(backChannelLogout).send(RevokedSession(sid, "web-bff"))
+    }
+
+    @Test
+    fun `OP logout without a browser session preserves the token family`() {
+        val (_, tokens) = newSession()
+        val response =
+            mvc
+                .perform(get("/connect/logout").queryParam("id_token_hint", tokens.get("id_token").asText()))
+                .andReturn()
+                .response
+        assertThat(response.status).isEqualTo(302)
+        val access = tokens.get("access_token").asText()
+        assertThat(
+            mvc
+                .perform(get("/api/v1/sessions").header("Authorization", "Bearer $access"))
+                .andReturn()
+                .response.status,
+        ).isEqualTo(200)
+        assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(200)
     }
 
     private fun logout(
