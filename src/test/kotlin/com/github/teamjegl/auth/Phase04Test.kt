@@ -1,6 +1,8 @@
 package com.github.teamjegl.auth
 
 import com.github.teamjegl.auth.account.LoginDetails
+import com.github.teamjegl.auth.oauth.BackChannelLogout
+import com.github.teamjegl.auth.oauth.RevokedSession
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
 import com.nimbusds.jose.crypto.RSASSASigner
@@ -22,6 +24,7 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockingDetails
+import org.mockito.Mockito.verify
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.simple.JdbcClient
@@ -92,6 +95,9 @@ class Phase04Test {
 
     @MockitoSpyBean
     private lateinit var encoder: PasswordEncoder
+
+    @MockitoSpyBean
+    private lateinit var backChannelLogout: BackChannelLogout
 
     private lateinit var mvc: MockMvc
 
@@ -167,6 +173,7 @@ class Phase04Test {
         val idToken = SignedJWT.parse(response.get("id_token").asText()).jwtClaimsSet
         assertThat(idToken.getLongClaim("auth_time")).isEqualTo(claims.getLongClaim("auth_time"))
         assertThat(claims.getStringClaim("sid")).isNotBlank()
+        assertThat(idToken.getStringClaim("sid")).isEqualTo(claims.getStringClaim("sid"))
         assertThat(claims.getClaim("email")).isNull()
         val old = response.get("refresh_token").asText()
         val rotated = refresh(old)
@@ -177,6 +184,7 @@ class Phase04Test {
             .isEqualTo(claims.getStringClaim("sid"))
         assertThat(refresh(old).first).isEqualTo(400)
         assertThat(refresh(replacement).first).isEqualTo(400)
+        verify(backChannelLogout).send(RevokedSession(UUID.fromString(claims.getStringClaim("sid")), "web-bff"))
     }
 
     @Test
@@ -213,7 +221,13 @@ class Phase04Test {
         assertThat(revoke("$path/$otherSid", access)).isEqualTo(404)
         assertThat(revoke("$path/$sid", access)).isEqualTo(204)
         assertThat(refresh(first.second.get("refresh_token").asText()).first).isEqualTo(400)
-        assertThat(revoke(path, access)).isEqualTo(204)
+        val inactive = mvc.perform(get(path).header("Authorization", "Bearer $access")).andReturn().response
+        assertSessionProblem(inactive, 401, "AUTH_UNAUTHENTICATED")
+        assertThat(revoke(path, access)).isEqualTo(401)
+        val secondAccess = second.get("access_token").asText()
+        assertThat(revoke(path, secondAccess)).isEqualTo(204)
+        verify(backChannelLogout).send(RevokedSession(UUID.fromString(sid), "web-bff"))
+        verify(backChannelLogout).send(RevokedSession(UUID.fromString(signedClaims(secondAccess).getStringClaim("sid")), "web-bff"))
         assertThat(refresh(second.get("refresh_token").asText()).first).isEqualTo(400)
         assertThat(refresh(other.get("refresh_token").asText()).first).isEqualTo(200)
     }
@@ -534,9 +548,12 @@ class Phase04Test {
 
     @Test
     fun `RFC 7009 revokes the family regardless of refresh ordering`() {
-        val revokedFirst = newSession().second.get("refresh_token").asText()
+        val tokens = newSession().second
+        val revokedFirst = tokens.get("refresh_token").asText()
         assertThat(revokeRefresh(revokedFirst)).isEqualTo(200)
         assertThat(refresh(revokedFirst).first).isEqualTo(400)
+        val sid = UUID.fromString(signedClaims(tokens.get("access_token").asText()).getStringClaim("sid"))
+        verify(backChannelLogout).send(RevokedSession(sid, "web-bff"))
 
         val rotatedFirst = newSession().second.get("refresh_token").asText()
         val rotated = refresh(rotatedFirst)
@@ -570,6 +587,9 @@ class Phase04Test {
         assertThat(accepted.status).isEqualTo(302)
         assertThat(accepted.redirectedUrl).isEqualTo(LOGOUT_REDIRECT)
         assertThat(session.isInvalid).isTrue()
+        assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(400)
+        val sid = UUID.fromString(signedClaims(tokens.get("access_token").asText()).getStringClaim("sid"))
+        verify(backChannelLogout).send(RevokedSession(sid, "web-bff"))
     }
 
     private fun logout(

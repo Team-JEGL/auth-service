@@ -1,5 +1,6 @@
 package com.github.teamjegl.auth.oauth
 
+import com.nimbusds.jwt.SignedJWT
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes
@@ -23,10 +24,18 @@ internal data class SessionCursor(
     val id: UUID,
 )
 
+internal data class LogoutSession(
+    val sid: UUID,
+    val owner: String,
+    val opLogin: UUID?,
+    val hasStableIdTokenSid: Boolean,
+)
+
 @Component
 class LoginSessions(
     private val jdbc: JdbcClient,
     private val transaction: TransactionTemplate,
+    private val revocations: SessionRevocations,
 ) {
     internal fun list(
         owner: String,
@@ -77,10 +86,7 @@ class LoginSessions(
                     .sql("update op_login set revoked = true where account_id = :account and not revoked")
                     .param("account", account)
                     .update()
-                jdbc
-                    .sql("update oauth2_authorization set session_revoked = true where principal_name = :owner and not session_revoked")
-                    .param("owner", owner)
-                    .update()
+                revocations.mark("principal_name = :owner", mapOf("owner" to owner))
                 true
             } else {
                 revokeOne(owner, sessionId)
@@ -107,11 +113,10 @@ class LoginSessions(
                 .single()
         }
         val revoked =
-            jdbc
-                .sql("update oauth2_authorization set session_revoked = true where $ACTIVE_SESSION_SQL and session_id = :session")
-                .param("owner", owner)
-                .param("session", sessionId)
-                .update() > 0
+            revocations.mark(
+                "$ACTIVE_SESSION_SQL and session_id = :session",
+                mapOf("owner" to owner, "session" to sessionId),
+            )
         if (revoked && login != null) {
             jdbc
                 .sql("update op_login set revoked = true where id = :login")
@@ -127,6 +132,45 @@ class LoginSessions(
                 .update()
         }
         return revoked
+    }
+
+    internal fun findLogoutSession(hint: String): LogoutSession? =
+        jdbc
+            .sql(
+                """
+                select session_id, principal_name, op_login_id from oauth2_authorization
+                where oidc_id_token_value = :hint and session_id is not null and not session_revoked
+                """.trimIndent(),
+            ).param("hint", hint)
+            .query { row, _ ->
+                val sid = row.getObject("session_id", UUID::class.java)
+                LogoutSession(
+                    sid,
+                    row.getString("principal_name"),
+                    row.getObject("op_login_id", UUID::class.java),
+                    SignedJWT.parse(hint).jwtClaimsSet.getStringClaim("sid") == sid.toString(),
+                )
+            }.optional()
+            .orElse(null)
+
+    internal fun isActive(
+        owner: String,
+        sid: String,
+    ): Boolean {
+        val uuid = runCatching { UUID.fromString(sid) }.getOrNull() ?: return false
+        return jdbc
+            .sql(
+                """
+                select exists (
+                    select 1 from oauth2_authorization
+                    where $ACTIVE_SESSION_SQL and (session_id = :uuid or id = :sid)
+                )
+                """.trimIndent(),
+            ).param("owner", owner)
+            .param("uuid", uuid)
+            .param("sid", sid)
+            .query(Boolean::class.javaObjectType)
+            .single()
     }
 
     internal fun idFor(authorizationId: String): UUID =
