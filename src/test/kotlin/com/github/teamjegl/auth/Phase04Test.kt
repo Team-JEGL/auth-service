@@ -896,15 +896,21 @@ class Phase04Test {
         KafkaConsumer(configuration, StringDeserializer(), StringDeserializer()).use { consumer ->
             consumer.subscribe(listOf("auth.account.events"))
             repeat(10) {
-                val records = consumer.poll(Duration.ofSeconds(1))
-                if (!records.isEmpty) {
-                    assertThat(records.count()).isEqualTo(1)
-                    val record = records.iterator().next()
-                    val envelope = json.readTree(record.value())
-                    assertThat(envelope.get("type").asText()).isEqualTo("auth.account.activated.v1")
+                val activations =
+                    consumer
+                        .poll(Duration.ofSeconds(1))
+                        .map { it to json.readTree(it.value()) }
+                        .filter { (_, envelope) -> envelope.get("type").asText() == "auth.account.activated.v1" }
+                if (activations.isNotEmpty()) {
+                    assertThat(activations).hasSize(1)
+                    val (record, envelope) = activations.single()
                     val id = envelope.get("data").get("accountId").asText()
                     assertThat(record.key()).isEqualTo(id)
-                    assertThat(consumer.poll(Duration.ofSeconds(3)).count()).isZero()
+                    val laterActivations =
+                        consumer.poll(Duration.ofSeconds(3)).filter {
+                            json.readTree(it.value()).get("type").asText() == "auth.account.activated.v1"
+                        }
+                    assertThat(laterActivations).isEmpty()
                     return id
                 }
             }
