@@ -5,6 +5,7 @@ import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import org.springframework.web.client.RestClientException
+import java.time.Instant
 import java.time.OffsetDateTime
 import java.util.UUID
 
@@ -27,7 +28,7 @@ class VerificationEmailOutbox(
         val delivery = claim() ?: return
         val token = cipher.decrypt(delivery.id, delivery.encryptedToken)
         try {
-            mail.send(delivery.id, delivery.email, token)
+            mail.send(delivery.id, delivery.accountId, delivery.email, token, delivery.expiresAt)
         } catch (_: RestClientException) {
             logger.warn("Verification email delivery failed for outbox entry {}", delivery.id)
             return
@@ -53,14 +54,17 @@ class VerificationEmailOutbox(
                 update verification_email_outbox pending
                 set available_at = clock_timestamp() + (:leaseMillis * interval '1 millisecond')
                 from candidate where pending.id = candidate.id
-                returning pending.id, candidate.email, pending.encrypted_token, pending.available_at
+                returning pending.id, pending.account_id, candidate.email, pending.encrypted_token,
+                    pending.expires_at, pending.available_at
                 """.trimIndent(),
             ).param("leaseMillis", leaseMillis)
             .query { row, _ ->
                 Delivery(
                     row.getObject("id", UUID::class.java),
+                    row.getObject("account_id", UUID::class.java),
                     row.getString("email"),
                     row.getBytes("encrypted_token"),
+                    row.getObject("expires_at", OffsetDateTime::class.java).toInstant(),
                     row.getObject("available_at", OffsetDateTime::class.java),
                 )
             }.optional()
@@ -68,8 +72,10 @@ class VerificationEmailOutbox(
 
     private data class Delivery(
         val id: UUID,
+        val accountId: UUID,
         val email: String,
         val encryptedToken: ByteArray,
+        val expiresAt: Instant,
         val lease: OffsetDateTime,
     )
 

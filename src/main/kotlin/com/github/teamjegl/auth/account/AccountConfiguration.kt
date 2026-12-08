@@ -4,6 +4,7 @@ import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.http.MediaType
 import org.springframework.http.client.JdkClientHttpRequestFactory
 import org.springframework.security.crypto.argon2.Argon2PasswordEncoder
 import org.springframework.security.crypto.password.PasswordEncoder
@@ -78,7 +79,7 @@ class AccountConfiguration {
                 .baseUrl(policy.notificationUrl.toString())
                 .requestFactory(factory)
                 .build()
-        return VerificationEmail { id, recipient, token ->
+        return VerificationEmail { id, accountId, recipient, token, expiresAt ->
             val actionUrl =
                 UriComponentsBuilder
                     .fromUri(policy.verificationPage)
@@ -89,12 +90,14 @@ class AccountConfiguration {
                 .post()
                 .uri("/api/v1/emails")
                 .header("Idempotency-Key", id.toString())
+                .contentType(MediaType.APPLICATION_JSON)
                 .body(
                     mapOf(
+                        "userId" to accountId.toString(),
                         "recipient" to recipient,
                         "template" to "EMAIL_VERIFICATION",
                         "locale" to "ko-KR",
-                        "variables" to mapOf("actionUrl" to actionUrl),
+                        "params" to mapOf("actionUrl" to actionUrl, "expiresAt" to expiresAt.toString()),
                     ),
                 ).retrieve()
                 .toBodilessEntity()

@@ -60,6 +60,7 @@ import java.security.Principal
 import java.security.SecureRandom
 import java.time.Duration
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Base64
 import java.util.Date
 import java.util.UUID
@@ -139,7 +140,7 @@ class Phase04Test {
         assertThat(login(email).first).isFalse()
         val message = json.readTree(requireNotNull(mail.poll(5, TimeUnit.SECONDS)))
         assertThat(message.get("recipient").asText()).isEqualTo(email)
-        val action = message.get("variables").get("actionUrl").asText()
+        val action = message.get("params").get("actionUrl").asText()
         val verification =
             UriComponentsBuilder
                 .fromUriString(action)
@@ -632,7 +633,18 @@ class Phase04Test {
                 .query { row, _ -> row.getBytes("encrypted_token") }
                 .single()
         val message = json.readTree(failed.second)
-        val actionUrl = message.get("variables").get("actionUrl").asText()
+        val params = message.get("params")
+        val expectedParams =
+            jdbc
+                .sql("select account_id, expires_at from verification_email_outbox where id = :id")
+                .param("id", key)
+                .query { row, _ ->
+                    row.getObject("account_id", UUID::class.java).toString() to
+                        row.getObject("expires_at", OffsetDateTime::class.java).toInstant().toString()
+                }.single()
+        assertThat(message.get("userId").asText()).isEqualTo(expectedParams.first)
+        assertThat(params.get("expiresAt").asText()).isEqualTo(expectedParams.second)
+        val actionUrl = params.get("actionUrl").asText()
         val link = UriComponentsBuilder.fromUriString(actionUrl).build()
         val token = link.queryParams.getFirst("token")
         assertThat(saved.decodeToString()).doesNotContain(address, requireNotNull(token))

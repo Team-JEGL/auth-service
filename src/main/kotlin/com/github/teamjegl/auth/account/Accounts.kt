@@ -27,8 +27,10 @@ interface AccountStore {
 fun interface VerificationEmail {
     fun send(
         id: UUID,
+        accountId: UUID,
         email: String,
         token: String,
+        expiresAt: Instant,
     )
 }
 
