@@ -1,5 +1,6 @@
 package com.github.teamjegl.auth.account
 
+import com.github.teamjegl.auth.oauth.OAuthPolicy
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.context.annotation.Bean
@@ -8,6 +9,8 @@ import org.springframework.http.MediaType
 import org.springframework.http.client.JdkClientHttpRequestFactory
 import org.springframework.security.crypto.argon2.Argon2PasswordEncoder
 import org.springframework.security.crypto.password.PasswordEncoder
+import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings
+import org.springframework.web.client.HttpClientErrorException
 import org.springframework.web.client.RestClient
 import org.springframework.web.util.UriComponentsBuilder
 import java.net.URI
@@ -70,14 +73,37 @@ class AccountConfiguration {
     ) = Accounts(store, { requireNotNull(encoder.encode(it)) }, clock, policy.minimumPasswordLength, policy.verificationLifetime)
 
     @Bean
-    fun verificationEmail(policy: AccountPolicy): VerificationEmail {
-        val http = HttpClient.newBuilder().connectTimeout(policy.notificationTimeout).build()
-        val factory = JdkClientHttpRequestFactory(http).apply { setReadTimeout(policy.notificationTimeout) }
+    fun notificationAccessTokens(
+        account: AccountPolicy,
+        client: NotificationClientPolicy,
+        oauth: OAuthPolicy,
+        settings: AuthorizationServerSettings,
+        clock: Clock,
+    ): ServiceAccessTokens {
+        val registered = oauth.clients.firstOrNull { it.id == client.clientId }
+        require(registered != null && NOTIFICATION_SCOPE in registered.serviceScopes) {
+            "auth.oauth.clients must register ${client.clientId} with service scope $NOTIFICATION_SCOPE"
+        }
+        val endpoint = "${settings.issuer}${settings.tokenEndpoint}"
+        return ServiceAccessTokens(
+            http = restClient(account.notificationTimeout),
+            tokenUri = client.tokenUri ?: URI.create(endpoint),
+            credentials = ServiceClientCredentials(client.clientId, client.signingKey(), endpoint),
+            scope = NOTIFICATION_SCOPE,
+            clock = clock,
+            refreshSkew = client.refreshSkew,
+        )
+    }
+
+    @Bean
+    fun verificationEmail(
+        policy: AccountPolicy,
+        tokens: ServiceAccessTokens,
+    ): VerificationEmail {
         val client =
-            RestClient
-                .builder()
+            restClient(policy.notificationTimeout)
+                .mutate()
                 .baseUrl(policy.notificationUrl.toString())
-                .requestFactory(factory)
                 .build()
         return VerificationEmail { id, accountId, recipient, token, expiresAt ->
             val actionUrl =
@@ -86,21 +112,44 @@ class AccountConfiguration {
                     .queryParam("token", token)
                     .build()
                     .toUriString()
-            client
-                .post()
-                .uri("/api/v1/emails")
-                .header("Idempotency-Key", id.toString())
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(
-                    mapOf(
-                        "userId" to accountId.toString(),
-                        "recipient" to recipient,
-                        "template" to "EMAIL_VERIFICATION",
-                        "locale" to "ko-KR",
-                        "params" to mapOf("actionUrl" to actionUrl, "expiresAt" to expiresAt.toString()),
-                    ),
-                ).retrieve()
-                .toBodilessEntity()
+            val body =
+                mapOf(
+                    "userId" to accountId.toString(),
+                    "recipient" to recipient,
+                    "template" to "EMAIL_VERIFICATION",
+                    "locale" to "ko-KR",
+                    "params" to mapOf("actionUrl" to actionUrl, "expiresAt" to expiresAt.toString()),
+                )
+            val send = { access: String ->
+                client
+                    .post()
+                    .uri("/api/v1/emails")
+                    .headers { it.setBearerAuth(access) }
+                    .header("Idempotency-Key", id.toString())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(body)
+                    .retrieve()
+                    .toBodilessEntity()
+            }
+            val access = tokens.current()
+            try {
+                send(access)
+            } catch (_: HttpClientErrorException.Unauthorized) {
+                // The token may have been revoked or rotated keys; reissue once, then leave retries to the outbox.
+                tokens.reject(access)
+                send(tokens.current())
+            }
         }
+    }
+
+    // The JDK client does not follow redirects by default, so the bearer token never leaves the configured host.
+    private fun restClient(timeout: Duration): RestClient {
+        val http = HttpClient.newBuilder().connectTimeout(timeout).build()
+        val factory = JdkClientHttpRequestFactory(http).apply { setReadTimeout(timeout) }
+        return RestClient.builder().requestFactory(factory).build()
+    }
+
+    private companion object {
+        const val NOTIFICATION_SCOPE = "notification.email:send"
     }
 }

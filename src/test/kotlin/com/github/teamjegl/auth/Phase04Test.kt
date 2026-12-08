@@ -73,7 +73,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 // Keep the authorization flows in one integration fixture so they share PostgreSQL and Kafka.
 @Suppress("LargeClass")
-@SpringBootTest
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.DEFINED_PORT)
 class Phase04Test {
     @Autowired
     private lateinit var context: WebApplicationContext
@@ -649,6 +649,7 @@ class Phase04Test {
         val token = link.queryParams.getFirst("token")
         assertThat(saved.decodeToString()).doesNotContain(address, requireNotNull(token))
         assertThat(outboxMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo(failed)
+        assertThat(unauthorizedMail.get()).isZero()
     }
 
     @Test
@@ -927,6 +928,13 @@ class Phase04Test {
             ).keyID("phase04-signing").keyUse(KeyUse.SIGNATURE).algorithm(JWSAlgorithm.RS256).generate()
         private val clientKey = RSAKeyGenerator(2048).keyID("phase04-client").generate()
         private val keyFile = Files.createTempFile("auth-test-", ".jwk").apply { Files.writeString(this, signingKey.toJSONString()) }
+        private val serviceClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-auth-service").generate()
+        private val serviceKeyFile =
+            Files.createTempFile("auth-svc-", ".jwk").apply { Files.writeString(this, serviceClientKey.toJSONString()) }
+        private val serverPort = java.net.ServerSocket(0).use { it.localPort }
+        private val unauthorizedMail =
+            java.util.concurrent.atomic
+                .AtomicInteger()
         private val postgres = PostgreSQLContainer(DockerImageName.parse("postgres:17-alpine"))
         private val kafka = KafkaContainer(DockerImageName.parse("apache/kafka-native:3.9.1"))
         private val mail = LinkedBlockingQueue<String>()
@@ -937,6 +945,11 @@ class Phase04Test {
                 createContext("/api/v1/emails") { exchange ->
                     exchange.use {
                         val body = it.requestBody.bufferedReader().readText()
+                        if (!isNotificationToken(it.requestHeaders.getFirst("Authorization"))) {
+                            unauthorizedMail.incrementAndGet()
+                            it.sendResponseHeaders(401, -1)
+                            return@use
+                        }
                         val isOutboxTest = body.contains("\"recipient\":\"outbox-")
                         val status = if (isOutboxTest && failOutboxMail.getAndSet(false)) SERVICE_UNAVAILABLE else 202
                         it.sendResponseHeaders(status, -1)
@@ -949,13 +962,28 @@ class Phase04Test {
                 }
                 createContext("/jwks") { exchange ->
                     exchange.use {
-                        val body = """{"keys":[${clientKey.toPublicJWK().toJSONString()}]}""".toByteArray()
+                        val keys = listOf(clientKey, serviceClientKey).joinToString(",") { key -> key.toPublicJWK().toJSONString() }
+                        val body = """{"keys":[$keys]}""".toByteArray()
                         it.responseHeaders.add("Content-Type", "application/json")
                         it.sendResponseHeaders(200, body.size.toLong())
                         it.responseBody.write(body)
                     }
                 }
             }
+
+        // Mirrors Notification's resource server check for the svc-auth-service email token.
+        private fun isNotificationToken(authorization: String?): Boolean {
+            if (authorization == null || !authorization.startsWith("Bearer ")) return false
+            val jwt = runCatching { SignedJWT.parse(authorization.removePrefix("Bearer ")) }.getOrNull() ?: return false
+            val claims = jwt.jwtClaimsSet
+            return jwt.verify(RSASSAVerifier(signingKey.toRSAPublicKey())) &&
+                claims.issuer == ISSUER &&
+                claims.subject == "svc-auth-service" &&
+                claims.getStringClaim("client_id") == "svc-auth-service" &&
+                claims.audience == listOf("notification-service") &&
+                claims.getStringClaim("scope") == "notification.email:send" &&
+                claims.expirationTime.after(Date())
+        }
 
         @JvmStatic
         @DynamicPropertySource
@@ -977,6 +1005,12 @@ class Phase04Test {
                 "auth.oauth.clients[0].post-logout-redirect-uri" to LOGOUT_REDIRECT,
                 "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,auth.session:manage,user.profile:read",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
+                "auth.oauth.clients[1].id" to "svc-auth-service",
+                "auth.oauth.clients[1].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
+                "auth.oauth.clients[1].service-scopes" to "notification.email:send",
+                "server.port" to serverPort.toString(),
+                "auth.account.notification-client.jwk" to serviceKeyFile.toString(),
+                "auth.account.notification-client.token-uri" to "http://127.0.0.1:$serverPort/oauth2/token",
                 "auth.account.minimum-password-length" to "12",
                 "auth.account.verification-lifetime" to "10m",
                 "auth.account.maximum-failures" to "3",
@@ -995,6 +1029,7 @@ class Phase04Test {
             kafka.stop()
             postgres.stop()
             Files.deleteIfExists(keyFile)
+            Files.deleteIfExists(serviceKeyFile)
         }
     }
 }
