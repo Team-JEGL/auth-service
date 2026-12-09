@@ -13,6 +13,8 @@ Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka�
   - `auth.account.notification-client.jwk`: 비밀 저장소에서 마운트하는 `svc-auth-service` 전용 RS256 개인 RSA JWK 경로(`kid` 필수, 2048비트 이상). 발급자 서명 키와 별도 키를 사용하고, 공개키만 등록된 `jwks-uri`에 게시합니다.
   - `auth.account.notification-client.token-uri`: 토큰 요청 주소(선택). 기본값은 `<issuer>/oauth2/token`이며, 내부 주소로 호출할 때만 지정합니다. client assertion의 `aud`는 항상 `<issuer>/oauth2/token`입니다.
   - `auth.account.notification-client.refresh-skew`: 만료 전 갱신 여유(기본 `1m`, 토큰 수명의 절반을 넘지 않음).
+  - 운영 요구사항: `notification-url`과 `token-uri`는 운영 환경에서 반드시 `https` 주소로 지정합니다. 애플리케이션은 로컬·테스트 모의 서버를 위해 `http`를 거부하지 않으므로, 평문 주소를 쓰면 서비스 토큰과 client assertion이 암호화 없이 전송됩니다. 내부망이라도 TLS(또는 mTLS 서비스 메시)를 거치는 주소만 배포 설정에 둡니다.
+  - Notification 메일 접수와 토큰 발급은 2xx 응답만 성공으로 봅니다. 리다이렉트는 따라가지 않으며(토큰이 다른 호스트로 전달되지 않도록), 3xx는 실패로 처리해 Outbox 행을 남기고 재시도합니다.
   - 토큰은 인스턴스 메모리에 캐시하며, Notification이 401을 반환하면 캐시를 버리고 한 번만 재발급·재요청합니다. 그 외 실패는 Outbox 재시도에 맡깁니다. 토큰·assertion·응답 본문은 로그와 예외 메시지에 남기지 않습니다.
 - `auth.account.verification-outbox-key`에는 비밀 저장소에서 동일 서비스 인스턴스들이 공유하는 Base64 인코딩 32바이트 AES 키를 주입합니다. 미발송 항목이 남아 있는 동안 같은 키를 유지합니다.
 - Argon2id의 `auth.account.argon2.memory-kib`, `auth.account.argon2.iterations`, `auth.account.argon2.parallelism`은 각각 19456 KiB, 2회, 1부터 설정할 수 있습니다.

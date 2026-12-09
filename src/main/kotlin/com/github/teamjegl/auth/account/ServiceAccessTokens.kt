@@ -110,7 +110,7 @@ class ServiceAccessTokens(
                 .accept(MediaType.APPLICATION_JSON)
                 .body(form)
                 .retrieve()
-                .onStatus({ it.isError }) { _, result ->
+                .onStatus({ !it.is2xxSuccessful }) { _, result ->
                     throw ServiceTokenException("Token endpoint rejected the $clientId request with status ${result.statusCode.value()}")
                 }.body(object : ParameterizedTypeReference<Map<String, Any?>>() {})
         return response?.let { parse(it, now) } ?: throw unusable()

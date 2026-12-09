@@ -12,6 +12,7 @@ import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings
 import org.springframework.web.client.HttpClientErrorException
 import org.springframework.web.client.RestClient
+import org.springframework.web.client.RestClientException
 import org.springframework.web.util.UriComponentsBuilder
 import java.net.URI
 import java.net.http.HttpClient
@@ -49,6 +50,11 @@ class Argon2Policy(
         const val MINIMUM_ITERATIONS = 2
     }
 }
+
+/** Notification answered without accepting the mail. Carries only the status, never headers or bodies. */
+class NotificationDeliveryException(
+    status: Int,
+) : RestClientException("Notification did not accept the verification email: status $status")
 
 @Configuration(proxyBeanMethods = false)
 class AccountConfiguration {
@@ -129,7 +135,11 @@ class AccountConfiguration {
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
                     .retrieve()
-                    .toBodilessEntity()
+                    // retrieve() only treats 4xx and 5xx as errors; a redirect or other non-2xx reply means the
+                    // mail was not accepted, so it must fail and keep the outbox entry for a retry.
+                    .onStatus({ !it.is2xxSuccessful && !it.isError }) { _, response ->
+                        throw NotificationDeliveryException(response.statusCode.value())
+                    }.toBodilessEntity()
             }
             val access = tokens.current()
             try {

@@ -38,6 +38,8 @@ class NotificationAuthenticationTest {
 
     @Volatile private var tokenStatus = 200
 
+    @Volatile private var redirectStatus = 302
+
     @Volatile private var tokenLifetime = 900L
 
     @Volatile private var grantedScope: String? = "notification.email:send"
@@ -150,6 +152,49 @@ class NotificationAuthenticationTest {
         } finally {
             forbidden.stop(0)
         }
+    }
+
+    @Test
+    fun `redirects are not followed and fail delivery so the outbox keeps the entry`() {
+        val followed = AtomicInteger()
+        val redirecting =
+            HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+                createContext("/api/v1/emails") { exchange ->
+                    exchange.use {
+                        mailAuthorizations.add(it.requestHeaders.getFirst("Authorization"))
+                        it.requestBody.readAllBytes()
+                        it.responseHeaders.add("Location", "$base/redirected")
+                        it.sendResponseHeaders(redirectStatus, -1)
+                    }
+                }
+                start()
+            }
+        server.createContext("/redirected") { exchange ->
+            exchange.use {
+                followed.incrementAndGet()
+                it.sendResponseHeaders(202, -1)
+            }
+        }
+        try {
+            val mail = mail(notificationUrl = "http://127.0.0.1:${redirecting.address.port}")
+            listOf(301, 302, 303, 307, 308).forEach { status ->
+                redirectStatus = status
+                val failure = runCatching { mail.sendTo("redirect@example.test") }.exceptionOrNull()
+                assertThat(failure).isInstanceOf(NotificationDeliveryException::class.java).isInstanceOf(RestClientException::class.java)
+                assertThat(failure?.message).contains("$status").doesNotContain("access-1")
+            }
+            assertThat(followed.get()).isZero()
+            assertThat(tokenRequests).hasSize(1)
+            assertThat(mailAuthorizations).hasSize(5)
+        } finally {
+            redirecting.stop(0)
+        }
+    }
+
+    @Test
+    fun `token endpoint redirects are rejected`() {
+        tokenStatus = 302
+        assertThatThrownBy { tokens().current() }.isInstanceOf(ServiceTokenException::class.java).hasMessageContaining("302")
     }
 
     @Test

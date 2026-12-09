@@ -653,6 +653,28 @@ class Phase04Test {
     }
 
     @Test
+    fun `a redirect from Notification keeps the outbox entry for a retry`() {
+        val address = "redirect-${UUID.randomUUID()}@example.test"
+        val registration = accountResponse("/api/v1/accounts", """{"email":"$address","password":"$PASSWORD"}""", serviceToken())
+        assertThat(registration.status).isEqualTo(202)
+        val (key, redirected) = requireNotNull(redirectedMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS))
+        assertThat(redirected).isTrue()
+        val id = UUID.fromString(key)
+        val pending = {
+            jdbc
+                .sql("select count(*) from verification_email_outbox where id = :id")
+                .param("id", id)
+                .query(Long::class.javaObjectType)
+                .single()
+        }
+        assertThat(pending()).isEqualTo(1L)
+        assertThat(redirectedMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo(key to false)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(MAIL_WAIT_SECONDS)
+        while (pending() != 0L && System.nanoTime() < deadline) Thread.sleep(OUTBOX_POLL_MILLIS)
+        assertThat(pending()).isZero()
+    }
+
+    @Test
     fun `locked and missing accounts both verify the dummy hash`() {
         val address = "locked-${UUID.randomUUID()}@example.test"
         val accountHash = requireNotNull(encoder.encode(PASSWORD))
@@ -921,6 +943,8 @@ class Phase04Test {
         private const val AUTH_TIME = 1_795_000_000L
         private const val MAIL_WAIT_SECONDS = 12L
         private const val SERVICE_UNAVAILABLE = 503
+        private const val FOUND = 302
+        private const val OUTBOX_POLL_MILLIS = 50L
         private val verifier = "K".repeat(43)
         private val signingKey =
             RSAKeyGenerator(
@@ -940,6 +964,8 @@ class Phase04Test {
         private val mail = LinkedBlockingQueue<String>()
         private val outboxMail = LinkedBlockingQueue<Pair<String, String>>()
         private val failOutboxMail = AtomicBoolean(true)
+        private val redirectedMail = LinkedBlockingQueue<Pair<String, Boolean>>()
+        private val redirectOutboxMail = AtomicBoolean(true)
         private val stub =
             HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
                 createContext("/api/v1/emails") { exchange ->
@@ -951,6 +977,13 @@ class Phase04Test {
                             return@use
                         }
                         val isOutboxTest = body.contains("\"recipient\":\"outbox-")
+                        if (body.contains("\"recipient\":\"redirect-")) {
+                            val redirect = redirectOutboxMail.getAndSet(false)
+                            if (redirect) it.responseHeaders.add("Location", "/api/v1/emails-moved")
+                            it.sendResponseHeaders(if (redirect) FOUND else 202, -1)
+                            redirectedMail.add(it.requestHeaders.getFirst("Idempotency-Key") to redirect)
+                            return@use
+                        }
                         val status = if (isOutboxTest && failOutboxMail.getAndSet(false)) SERVICE_UNAVAILABLE else 202
                         it.sendResponseHeaders(status, -1)
                         if (isOutboxTest) {
