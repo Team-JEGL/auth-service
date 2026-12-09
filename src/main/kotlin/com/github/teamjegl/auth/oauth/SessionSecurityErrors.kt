@@ -103,7 +103,14 @@ class SessionSecurityErrors(
 
 private const val SESSION_SCOPE = "auth.session:manage"
 
-internal fun Jwt?.canManageSessions(): Boolean = this != null && hasSessionAudience() && hasSessionScope() && isSessionUser()
+internal fun Jwt?.canManageSessions(sessions: LoginSessions): Boolean {
+    this ?: return false
+    if (!hasSessionAudience() || !hasSessionScope() || !isSessionUser()) return false
+    if (!sessions.isActive(requireNotNull(subject), requireNotNull(getClaimAsString("sid")))) {
+        throw InvalidBearerTokenException("The session is inactive")
+    }
+    return true
+}
 
 private fun Jwt.hasSessionAudience(): Boolean = "auth-service" in audience.orEmpty()
 

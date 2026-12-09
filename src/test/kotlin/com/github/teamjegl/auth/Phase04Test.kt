@@ -1,6 +1,7 @@
 package com.github.teamjegl.auth
 
 import com.github.teamjegl.auth.account.LoginDetails
+import com.github.teamjegl.auth.oauth.LoginSessions
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
 import com.nimbusds.jose.crypto.RSASSASigner
@@ -46,6 +47,7 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delet
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
+import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.web.context.WebApplicationContext
 import org.springframework.web.util.UriComponentsBuilder
 import org.testcontainers.kafka.KafkaContainer
@@ -92,6 +94,12 @@ class Phase04Test {
 
     @MockitoSpyBean
     private lateinit var encoder: PasswordEncoder
+
+    @Autowired
+    private lateinit var loginSessions: LoginSessions
+
+    @Autowired
+    private lateinit var transaction: TransactionTemplate
 
     private lateinit var mvc: MockMvc
 
@@ -167,6 +175,7 @@ class Phase04Test {
         val idToken = SignedJWT.parse(response.get("id_token").asText()).jwtClaimsSet
         assertThat(idToken.getLongClaim("auth_time")).isEqualTo(claims.getLongClaim("auth_time"))
         assertThat(claims.getStringClaim("sid")).isNotBlank()
+        assertThat(idToken.getStringClaim("sid")).isEqualTo(claims.getStringClaim("sid"))
         assertThat(claims.getClaim("email")).isNull()
         val old = response.get("refresh_token").asText()
         val rotated = refresh(old)
@@ -177,6 +186,7 @@ class Phase04Test {
             .isEqualTo(claims.getStringClaim("sid"))
         assertThat(refresh(old).first).isEqualTo(400)
         assertThat(refresh(replacement).first).isEqualTo(400)
+        assertThat(queuedLogouts(UUID.fromString(claims.getStringClaim("sid")))).isEqualTo(1)
     }
 
     @Test
@@ -213,9 +223,29 @@ class Phase04Test {
         assertThat(revoke("$path/$otherSid", access)).isEqualTo(404)
         assertThat(revoke("$path/$sid", access)).isEqualTo(204)
         assertThat(refresh(first.second.get("refresh_token").asText()).first).isEqualTo(400)
-        assertThat(revoke(path, access)).isEqualTo(204)
+        val inactive = mvc.perform(get(path).header("Authorization", "Bearer $access")).andReturn().response
+        assertSessionProblem(inactive, 401, "AUTH_UNAUTHENTICATED")
+        assertThat(revoke(path, access)).isEqualTo(401)
+        val secondAccess = second.get("access_token").asText()
+        assertThat(revoke(path, secondAccess)).isEqualTo(204)
+        assertThat(queuedLogouts(UUID.fromString(sid))).isEqualTo(1)
+        assertThat(queuedLogouts(UUID.fromString(signedClaims(secondAccess).getStringClaim("sid")))).isEqualTo(1)
         assertThat(refresh(second.get("refresh_token").asText()).first).isEqualTo(400)
         assertThat(refresh(other.get("refresh_token").asText()).first).isEqualTo(200)
+    }
+
+    @Test
+    fun `a rolled back session revocation leaves the session active without notifying the client`() {
+        val (_, tokens) = newSession()
+        val claims = signedClaims(tokens.get("access_token").asText())
+        val sid = UUID.fromString(claims.getStringClaim("sid"))
+        transaction.executeWithoutResult {
+            assertThat(loginSessions.revoke(claims.subject, sid)).isTrue()
+            it.setRollbackOnly()
+        }
+
+        assertThat(queuedLogouts(sid)).isZero()
+        assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(200)
     }
 
     @Test
@@ -534,9 +564,12 @@ class Phase04Test {
 
     @Test
     fun `RFC 7009 revokes the family regardless of refresh ordering`() {
-        val revokedFirst = newSession().second.get("refresh_token").asText()
+        val tokens = newSession().second
+        val revokedFirst = tokens.get("refresh_token").asText()
         assertThat(revokeRefresh(revokedFirst)).isEqualTo(200)
         assertThat(refresh(revokedFirst).first).isEqualTo(400)
+        val sid = UUID.fromString(signedClaims(tokens.get("access_token").asText()).getStringClaim("sid"))
+        assertThat(queuedLogouts(sid)).isEqualTo(1)
 
         val rotatedFirst = newSession().second.get("refresh_token").asText()
         val rotated = refresh(rotatedFirst)
@@ -545,6 +578,13 @@ class Phase04Test {
         assertThat(revokeRefresh(rotatedFirst)).isEqualTo(200)
         assertThat(refresh(replacement).first).isEqualTo(400)
     }
+
+    private fun queuedLogouts(sid: UUID): Int =
+        jdbc
+            .sql("select count(*) from backchannel_logout_outbox where session_id = :sid and client_id = 'web-bff'")
+            .param("sid", sid)
+            .query(Int::class.java)
+            .single()
 
     private fun revokeRefresh(token: String): Int =
         mvc
@@ -570,6 +610,28 @@ class Phase04Test {
         assertThat(accepted.status).isEqualTo(302)
         assertThat(accepted.redirectedUrl).isEqualTo(LOGOUT_REDIRECT)
         assertThat(session.isInvalid).isTrue()
+        assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(400)
+        val sid = UUID.fromString(signedClaims(tokens.get("access_token").asText()).getStringClaim("sid"))
+        assertThat(queuedLogouts(sid)).isEqualTo(1)
+    }
+
+    @Test
+    fun `OP logout without a browser session preserves the token family`() {
+        val (_, tokens) = newSession()
+        val response =
+            mvc
+                .perform(get("/connect/logout").queryParam("id_token_hint", tokens.get("id_token").asText()))
+                .andReturn()
+                .response
+        assertThat(response.status).isEqualTo(302)
+        val access = tokens.get("access_token").asText()
+        assertThat(
+            mvc
+                .perform(get("/api/v1/sessions").header("Authorization", "Bearer $access"))
+                .andReturn()
+                .response.status,
+        ).isEqualTo(200)
+        assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(200)
     }
 
     private fun logout(
@@ -981,6 +1043,8 @@ class Phase04Test {
                 "auth.oauth.clients[0].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
                 "auth.oauth.clients[0].redirect-uri" to REDIRECT,
                 "auth.oauth.clients[0].post-logout-redirect-uri" to LOGOUT_REDIRECT,
+                // Unreachable on purpose: notifications stay in the outbox so the tests can observe them.
+                "auth.oauth.clients[0].back-channel-logout-uri" to "https://127.0.0.1:1/backchannel-logout",
                 "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,auth.session:manage,user.profile:read",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.account.minimum-password-length" to "12",

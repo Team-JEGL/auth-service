@@ -11,6 +11,7 @@ import org.springframework.security.core.Authentication
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes
+import org.springframework.security.oauth2.core.OAuth2RefreshToken
 import org.springframework.security.oauth2.server.authorization.JdbcOAuth2AuthorizationService
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService
@@ -124,13 +125,15 @@ class AuthorizationPersistence {
         jdbc: JdbcClient,
         transaction: TransactionTemplate,
         authorizations: OAuth2AuthorizationService,
-    ) = RefreshRotation(jdbc, transaction, authorizations)
+        revocations: SessionRevocations,
+    ) = RefreshRotation(jdbc, transaction, authorizations, revocations)
 }
 
 class RefreshRotation(
     private val jdbc: JdbcClient,
     private val transaction: TransactionTemplate,
     private val authorizations: OAuth2AuthorizationService,
+    private val revocations: SessionRevocations,
 ) {
     fun wrap(delegate: AuthenticationProvider): AuthenticationProvider =
         object : AuthenticationProvider by delegate {
@@ -154,15 +157,13 @@ class RefreshRotation(
 
                 return transaction.execute {
                     val family = lockFamily(request.token, clientId)
-                    if (family == null) lockAccessToken(request.token, clientId)
-                    val current = family?.let(authorizations::findById)?.refreshToken?.token
-                    val revocation =
-                        if (current != null && current.tokenValue != request.token) {
-                            OAuth2TokenRevocationAuthenticationToken(current.tokenValue, client, request.tokenTypeHint)
-                        } else {
-                            request
-                        }
-                    delegate.authenticate(revocation)
+                    if (family != null) {
+                        revocations.mark("id = :id", mapOf("id" to family))
+                        OAuth2TokenRevocationAuthenticationToken(OAuth2RefreshToken(request.token, Instant.now()), client)
+                    } else {
+                        lockAccessToken(request.token, clientId)
+                        delegate.authenticate(request)
+                    }
                 }
             }
         }
@@ -193,7 +194,7 @@ class RefreshRotation(
 
         val current = authorizations.findById(family) ?: return null
         if (current.refreshToken?.token?.tokenValue != grant.refreshToken) {
-            authorizations.remove(current)
+            revocations.mark("id = :id", mapOf("id" to family))
             return null
         }
 
