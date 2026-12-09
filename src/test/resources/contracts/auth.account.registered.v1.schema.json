@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:auth-service:event:auth.account.registered.v1",
+  "title": "auth.account.registered.v1 — 계정 생성됨",
+  "description": "계정이 생성됨. 이메일 가입은 PENDING_VERIFICATION, 소셜 가입은 ACTIVE로 생성될 수 있다. 이메일 주소 등 개인정보는 포함하지 않는다.",
+  "x-topic": "auth.account.events",
+  "x-producer": "auth-service",
+  "x-consumers": [
+    "user-service"
+  ],
+  "x-partition-key": "/data/accountId",
+  "allOf": [
+    {
+      "$ref": "urn:team-jegl:contracts:platform-common:schema:cloudevent-envelope:1"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "auth.account.registered.v1"
+    },
+    "source": {
+      "const": "/auth-service"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^account/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "dataschema": {
+      "const": "urn:team-jegl:contracts:auth-service:event:auth.account.registered.v1"
+    },
+    "data": {
+      "$ref": "#/$defs/data"
+    }
+  },
+  "$defs": {
+    "data": {
+      "type": "object",
+      "required": [
+        "accountId",
+        "registrationMethod",
+        "status",
+        "registeredAt"
+      ],
+      "properties": {
+        "accountId": {
+          "$ref": "#/$defs/uuidV7",
+          "description": "= 플랫폼 사용자 ID(JWT sub)"
+        },
+        "registrationMethod": {
+          "enum": [
+            "EMAIL",
+            "GOOGLE",
+            "KAKAO",
+            "DISCORD"
+          ]
+        },
+        "status": {
+          "enum": [
+            "PENDING_VERIFICATION",
+            "ACTIVE"
+          ]
+        },
+        "registeredAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}
