@@ -1,6 +1,10 @@
 package com.github.teamjegl.auth
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import com.github.teamjegl.auth.account.LoginDetails
+import com.github.teamjegl.auth.account.ServiceAccessTokens
 import com.github.teamjegl.auth.oauth.LoginSessions
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
@@ -23,6 +27,7 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockingDetails
+import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.simple.JdbcClient
@@ -75,7 +80,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 // Keep the authorization flows in one integration fixture so they share PostgreSQL and Kafka.
 @Suppress("LargeClass")
-@SpringBootTest
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.DEFINED_PORT)
 class Phase04Test {
     @Autowired
     private lateinit var context: WebApplicationContext
@@ -94,6 +99,9 @@ class Phase04Test {
 
     @MockitoSpyBean
     private lateinit var encoder: PasswordEncoder
+
+    @MockitoSpyBean
+    private lateinit var serviceTokens: ServiceAccessTokens
 
     @Autowired
     private lateinit var loginSessions: LoginSessions
@@ -711,6 +719,61 @@ class Phase04Test {
         val token = link.queryParams.getFirst("token")
         assertThat(saved.decodeToString()).doesNotContain(address, requireNotNull(token))
         assertThat(outboxMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo(failed)
+        assertThat(unauthorizedMail.get()).isZero()
+    }
+
+    @Test
+    fun `a redirect from Notification keeps the outbox entry for a retry`() {
+        val address = "redirect-${UUID.randomUUID()}@example.test"
+        val registration = accountResponse("/api/v1/accounts", """{"email":"$address","password":"$PASSWORD"}""", serviceToken())
+        assertThat(registration.status).isEqualTo(202)
+        val (key, redirected) = requireNotNull(redirectedMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS))
+        assertThat(redirected).isTrue()
+        val id = UUID.fromString(key)
+        val pending = {
+            jdbc
+                .sql("select count(*) from verification_email_outbox where id = :id")
+                .param("id", id)
+                .query(Long::class.javaObjectType)
+                .single()
+        }
+        assertThat(pending()).isEqualTo(1L)
+        assertThat(redirectedMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo(key to false)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(MAIL_WAIT_SECONDS)
+        while (pending() != 0L && System.nanoTime() < deadline) Thread.sleep(OUTBOX_POLL_MILLIS)
+        assertThat(pending()).isZero()
+    }
+
+    @Test
+    fun `an unexpected delivery failure keeps the outbox entry and logs no secret`() {
+        val logs = ListAppender<ILoggingEvent>().apply { start() }
+        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger
+        val armed = AtomicBoolean(true)
+        // A header value the JDK client rejects with an IllegalArgumentException quoting it.
+        doAnswer { invocation ->
+            if (armed.getAndSet(false)) "$HEADER_SECRET\nInjected: header" else invocation.callRealMethod()
+        }.`when`(serviceTokens).current()
+        root.addAppender(logs)
+        try {
+            val address = "unexpected-${UUID.randomUUID()}@example.test"
+            val registration = accountResponse("/api/v1/accounts", """{"email":"$address","password":"$PASSWORD"}""", serviceToken())
+            assertThat(registration.status).isEqualTo(202)
+            val key = requireNotNull(unexpectedMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS))
+            val failure =
+                logs.list.single { it.formattedMessage.startsWith("Verification email delivery failed unexpectedly") }
+            assertThat(failure.formattedMessage).contains(IllegalArgumentException::class.java.name)
+            assertThat(failure.throwableProxy).isNull()
+            val failedId = failure.argumentArray.first().toString()
+            assertThat(failedId).isEqualTo(key)
+            logs.list.forEach { event ->
+                val proxies = generateSequence(event.throwableProxy) { it.cause }.toList()
+                val texts = listOf(event.formattedMessage) + proxies.mapNotNull { it.message } + event.argumentArray.orEmpty().map { "$it" }
+                texts.forEach { text -> assertThat(text).doesNotContain(HEADER_SECRET) }
+            }
+        } finally {
+            root.detachAppender(logs)
+            armed.set(false)
+        }
     }
 
     @Test
@@ -988,6 +1051,9 @@ class Phase04Test {
         private const val AUTH_TIME = 1_795_000_000L
         private const val MAIL_WAIT_SECONDS = 12L
         private const val SERVICE_UNAVAILABLE = 503
+        private const val FOUND = 302
+        private const val OUTBOX_POLL_MILLIS = 50L
+        private const val HEADER_SECRET = "synthetic-unexpected-header-secret"
         private val verifier = "K".repeat(43)
         private val signingKey =
             RSAKeyGenerator(
@@ -995,17 +1061,44 @@ class Phase04Test {
             ).keyID("phase04-signing").keyUse(KeyUse.SIGNATURE).algorithm(JWSAlgorithm.RS256).generate()
         private val clientKey = RSAKeyGenerator(2048).keyID("phase04-client").generate()
         private val keyFile = Files.createTempFile("auth-test-", ".jwk").apply { Files.writeString(this, signingKey.toJSONString()) }
+        private val serviceClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-auth-service").generate()
+        private val serviceKeyFile =
+            Files.createTempFile("auth-svc-", ".jwk").apply { Files.writeString(this, serviceClientKey.toJSONString()) }
+        private val serverPort = java.net.ServerSocket(0).use { it.localPort }
+        private val unauthorizedMail =
+            java.util.concurrent.atomic
+                .AtomicInteger()
         private val postgres = PostgreSQLContainer(DockerImageName.parse("postgres:17-alpine"))
         private val kafka = KafkaContainer(DockerImageName.parse("apache/kafka-native:3.9.1"))
         private val mail = LinkedBlockingQueue<String>()
         private val outboxMail = LinkedBlockingQueue<Pair<String, String>>()
         private val failOutboxMail = AtomicBoolean(true)
+        private val redirectedMail = LinkedBlockingQueue<Pair<String, Boolean>>()
+        private val redirectOutboxMail = AtomicBoolean(true)
+        private val unexpectedMail = LinkedBlockingQueue<String>()
         private val stub =
             HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
                 createContext("/api/v1/emails") { exchange ->
                     exchange.use {
                         val body = it.requestBody.bufferedReader().readText()
+                        if (!isNotificationToken(it.requestHeaders.getFirst("Authorization"))) {
+                            unauthorizedMail.incrementAndGet()
+                            it.sendResponseHeaders(401, -1)
+                            return@use
+                        }
                         val isOutboxTest = body.contains("\"recipient\":\"outbox-")
+                        if (body.contains("\"recipient\":\"unexpected-")) {
+                            it.sendResponseHeaders(202, -1)
+                            unexpectedMail.add(it.requestHeaders.getFirst("Idempotency-Key"))
+                            return@use
+                        }
+                        if (body.contains("\"recipient\":\"redirect-")) {
+                            val redirect = redirectOutboxMail.getAndSet(false)
+                            if (redirect) it.responseHeaders.add("Location", "/api/v1/emails-moved")
+                            it.sendResponseHeaders(if (redirect) FOUND else 202, -1)
+                            redirectedMail.add(it.requestHeaders.getFirst("Idempotency-Key") to redirect)
+                            return@use
+                        }
                         val status = if (isOutboxTest && failOutboxMail.getAndSet(false)) SERVICE_UNAVAILABLE else 202
                         it.sendResponseHeaders(status, -1)
                         if (isOutboxTest) {
@@ -1017,13 +1110,28 @@ class Phase04Test {
                 }
                 createContext("/jwks") { exchange ->
                     exchange.use {
-                        val body = """{"keys":[${clientKey.toPublicJWK().toJSONString()}]}""".toByteArray()
+                        val keys = listOf(clientKey, serviceClientKey).joinToString(",") { key -> key.toPublicJWK().toJSONString() }
+                        val body = """{"keys":[$keys]}""".toByteArray()
                         it.responseHeaders.add("Content-Type", "application/json")
                         it.sendResponseHeaders(200, body.size.toLong())
                         it.responseBody.write(body)
                     }
                 }
             }
+
+        // Mirrors Notification's resource server check for the svc-auth-service email token.
+        private fun isNotificationToken(authorization: String?): Boolean {
+            if (authorization == null || !authorization.startsWith("Bearer ")) return false
+            val jwt = runCatching { SignedJWT.parse(authorization.removePrefix("Bearer ")) }.getOrNull() ?: return false
+            val claims = jwt.jwtClaimsSet
+            return jwt.verify(RSASSAVerifier(signingKey.toRSAPublicKey())) &&
+                claims.issuer == ISSUER &&
+                claims.subject == "svc-auth-service" &&
+                claims.getStringClaim("client_id") == "svc-auth-service" &&
+                claims.audience == listOf("notification-service") &&
+                claims.getStringClaim("scope") == "notification.email:send" &&
+                claims.expirationTime.after(Date())
+        }
 
         @JvmStatic
         @DynamicPropertySource
@@ -1047,6 +1155,12 @@ class Phase04Test {
                 "auth.oauth.clients[0].back-channel-logout-uri" to "https://127.0.0.1:1/backchannel-logout",
                 "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,auth.session:manage,user.profile:read",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
+                "auth.oauth.clients[1].id" to "svc-auth-service",
+                "auth.oauth.clients[1].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
+                "auth.oauth.clients[1].service-scopes" to "notification.email:send",
+                "server.port" to serverPort.toString(),
+                "auth.account.notification-client.jwk" to serviceKeyFile.toString(),
+                "auth.account.notification-client.token-uri" to "http://127.0.0.1:$serverPort/oauth2/token",
                 "auth.account.minimum-password-length" to "12",
                 "auth.account.verification-lifetime" to "10m",
                 "auth.account.maximum-failures" to "3",
@@ -1065,6 +1179,7 @@ class Phase04Test {
             kafka.stop()
             postgres.stop()
             Files.deleteIfExists(keyFile)
+            Files.deleteIfExists(serviceKeyFile)
         }
     }
 }

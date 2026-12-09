@@ -9,6 +9,16 @@ Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka�
 - `auth.oauth.clients[].id`, `jwks-uri`, `redirect-uri`, `user-scopes`, `service-scopes`로 환경별 OAuth 클라이언트를 구성합니다. BFF의 두 흐름은 각각 해당 종류의 scope를 명시합니다.
 - `auth.account.minimum-password-length`, `maximum-failures`, `lock-duration`, `verification-lifetime`, `notification-url`, `verification-page`, `notification-timeout`을 지정합니다. 비밀번호와 잠금 정책 수치는 환경에서 정합니다. 관리자 scope 할당은 미확정입니다.
 - 가입·이메일 인증 API는 BFF의 서비스 Access Token을 요구합니다. `notification-url`은 이 단계에서 `POST /api/v1/emails` 모의 서버로 설정합니다.
+- 인증 메일 요청에는 `svc-auth-service` 서비스 토큰(`notification.email:send`, audience `notification-service`)을 `Authorization: Bearer`로 첨부합니다. Auth는 자기 토큰 엔드포인트에 `private_key_jwt` client credentials로 토큰을 요청하므로 `auth.oauth.clients`에 `svc-auth-service`와 해당 `service-scopes`를 등록해야 하며, 없으면 기동하지 않습니다.
+  - `auth.account.notification-client.jwk`: 비밀 저장소에서 마운트하는 `svc-auth-service` 전용 RS256 개인 RSA JWK 경로(`kid` 필수, 2048비트 이상). 발급자 서명 키와 별도 키를 사용하고, 공개키만 등록된 `jwks-uri`에 게시합니다.
+  - `auth.account.notification-client.token-uri`: 토큰 요청 주소(선택). 기본값은 `<issuer>/oauth2/token`이며, 내부 주소로 호출할 때만 지정합니다. client assertion의 `aud`는 항상 `<issuer>/oauth2/token`입니다.
+  - `auth.account.notification-client.refresh-skew`: 만료 전 갱신 여유(기본 `1m`, 토큰 수명의 절반을 넘지 않음).
+  - 운영 요구사항: `notification-url`과 `token-uri`는 운영 환경에서 반드시 `https` 주소로 지정합니다. 애플리케이션은 로컬·테스트 모의 서버를 위해 `http`를 거부하지 않으므로, 평문 주소를 쓰면 서비스 토큰과 client assertion이 암호화 없이 전송됩니다. 내부망이라도 TLS(또는 mTLS 서비스 메시)를 거치는 주소만 배포 설정에 둡니다.
+  - Notification 메일 접수와 토큰 발급은 2xx 응답만 성공으로 봅니다. 리다이렉트는 따라가지 않으며(토큰이 다른 호스트로 전달되지 않도록), 그 밖의 응답(3xx·4xx·5xx)은 상태 코드만 담은 예외로 실패시켜 Outbox 행을 남기고 재시도합니다. 오류 응답의 본문과 헤더는 읽거나 보관하지 않습니다.
+  - client assertion 폼과 인증 링크가 든 메일 본문은 직접 직렬화한 바이트로 전송해 HTTP 메시지 컨버터를 거치지 않습니다. 따라서 `org.springframework` 로거를 DEBUG로 켜도 요청 본문이 로그에 기록되지 않습니다.
+  - 토큰 엔드포인트 응답은 64KiB를 넘으면 파싱하지 않고 거부합니다. `access_token`은 RFC 6750 `b64token` 문자 집합(`A-Z a-z 0-9 - . _ ~ + /` 뒤에 `=` 패딩)과 최대 4096자를 만족해야 캐시·사용하며, 아니면 값을 담지 않은 오류로 처리합니다. Outbox는 예상하지 못한 예외도 예외 타입만 기록하고 행을 남겨 재시도합니다.
+  - 운영 요구사항: 운영 JVM에서는 JDK HTTP 클라이언트 진단 로그를 꺼 둡니다. `-Djdk.httpclient.HttpClient.log`(특히 `headers`, `requests`, `content`, `all`)와 `-Djdk.internal.httpclient.debug`, `-Djdk.internal.httpclient.hpack.debug`, `-Djdk.internal.httpclient.websocket.debug`를 지정하지 않으며, `jdk.httpclient.*`·`jdk.internal.httpclient.*` System.Logger/JUL 로거도 DEBUG 이하로 켜지 않습니다. 이 옵션들은 애플리케이션 코드를 거치지 않고 `Authorization` 헤더와 요청 본문(client assertion, 인증 링크)을 기록할 수 있습니다.
+  - 토큰은 인스턴스 메모리에 캐시하며, Notification이 401을 반환하면 캐시를 버리고 한 번만 재발급·재요청합니다. 그 외 실패는 Outbox 재시도에 맡깁니다. 토큰·assertion·응답 본문은 로그와 예외 메시지에 남기지 않습니다.
 - `auth.account.verification-outbox-key`에는 비밀 저장소에서 동일 서비스 인스턴스들이 공유하는 Base64 인코딩 32바이트 AES 키를 주입합니다. 미발송 항목이 남아 있는 동안 같은 키를 유지합니다.
 - Argon2id의 `auth.account.argon2.memory-kib`, `auth.account.argon2.iterations`, `auth.account.argon2.parallelism`은 각각 19456 KiB, 2회, 1부터 설정할 수 있습니다.
 
