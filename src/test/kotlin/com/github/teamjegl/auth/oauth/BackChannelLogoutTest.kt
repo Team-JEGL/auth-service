@@ -35,6 +35,10 @@ class BackChannelLogoutTest {
     private val key = RSAKeyGenerator(2048).keyID("test-signing").generate()
     private val received = Collections.synchronizedList(mutableListOf<SignedJWT>())
     private val status = AtomicInteger(200)
+    private val requests = AtomicInteger()
+
+    @Volatile
+    private var onRequest: (() -> Unit)? = null
 
     @Volatile
     private var hold: CountDownLatch? = null
@@ -52,10 +56,13 @@ class BackChannelLogoutTest {
                 createContext(PATH) { exchange ->
                     exchange.use {
                         val form = it.requestBody.reader().readText()
+                        requests.incrementAndGet()
                         arrived.countDown()
                         hold?.await(HOLD_SECONDS, TimeUnit.SECONDS)
+                        onRequest?.invoke()
                         val code = status.get()
                         if (code == 200) received.add(SignedJWT.parse(URLDecoder.decode(form.substringAfter('='), UTF_8)))
+                        if (code in 300..399) it.responseHeaders.add("Location", "https://elsewhere.example.test/logout")
                         it.sendResponseHeaders(code, -1)
                     }
                 }
@@ -224,6 +231,127 @@ class BackChannelLogoutTest {
         assertThat(lastError(event)).isEqualTo("client has no back-channel logout URI")
     }
 
+    @Test
+    fun `a redirect response is retried and never deletes the notification`() {
+        val meters = SimpleMeterRegistry()
+        val logout = instance(meters = meters, maxAttempts = 2)
+        val event = enqueue(UUID.randomUUID())
+        status.set(FOUND)
+
+        assertThat(logout.relay()).isEqualTo(1)
+        assertThat(state(event)).isEqualTo("pending" to 1)
+        assertThat(lastError(event)).isEqualTo("relying party responded with HTTP 302")
+        drain(logout)
+
+        assertThat(state(event)).isEqualTo("failed" to 2)
+        assertThat(requests.get()).isEqualTo(2)
+        assertThat(meters.counter(DELIVERIES, "outcome", "delivered").count()).isZero()
+        assertThat(meters.counter(DELIVERIES, "outcome", "retried").count()).isEqualTo(1.0)
+        assertThat(meters.counter(DELIVERIES, "outcome", "failed").count()).isEqualTo(1.0)
+    }
+
+    @Test
+    fun `every 3xx status is a failed delivery`() {
+        val logout = instance(maxAttempts = 1)
+        listOf(301, 302, 303, 307, 308).forEach { code ->
+            status.set(code)
+            val event = enqueue(UUID.randomUUID())
+
+            assertThat(logout.relay()).isEqualTo(1)
+
+            assertThat(state(event)).isEqualTo("failed" to 1)
+            assertThat(lastError(event)).isEqualTo("relying party responded with HTTP $code")
+        }
+        assertThat(received).isEmpty()
+    }
+
+    @Test
+    fun `a crash right after the last attempt parks the notification without sending it again`() {
+        val meters = SimpleMeterRegistry()
+        val logout = instance(meters = meters, maxAttempts = 3)
+        val exhausted = enqueue(UUID.randomUUID())
+        val lastChance = enqueue(UUID.randomUUID())
+        // Instances claimed these rows (3 and 2 times) and crashed each time before recording an outcome.
+        crashAfterClaims(exhausted, 3)
+        crashAfterClaims(lastChance, 2)
+
+        drain(logout)
+
+        assertThat(state(exhausted)).isEqualTo("failed" to 3)
+        assertThat(lastError(exhausted)).isEqualTo("delivery attempts exhausted before the last outcome was recorded")
+        assertThat(requests.get()).isEqualTo(1)
+        assertThat(received.single().jwtClaimsSet.jwtid).isEqualTo(lastChance.toString())
+        assertThat(rows()).isEqualTo(1)
+        assertThat(meters.counter(DELIVERIES, "outcome", "failed").count()).isEqualTo(1.0)
+        assertThat(meters.counter(DELIVERIES, "outcome", "delivered").count()).isEqualTo(1.0)
+        assertThat(logout.relay()).isZero()
+        assertThat(requests.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun `a crash on the last attempt of the real relay stops further sends`() {
+        val logout = instance(maxAttempts = 2)
+        val event = enqueue(UUID.randomUUID())
+        // The relay's own claim runs, the request reaches the relying party, then the outcome is lost as if the
+        // process died: the lease is expired by hand instead of recording success or failure.
+        status.set(SERVICE_UNAVAILABLE)
+        assertThat(logout.relay()).isEqualTo(1)
+        assertThat(state(event)).isEqualTo("pending" to 1)
+        onRequest = {
+            jdbc
+                .sql("update backchannel_logout_outbox set available_at = clock_timestamp() - interval '1 second' where id = :id")
+                .param("id", event)
+                .update()
+        }
+        Thread.sleep(BACKOFF.toMillis() + POLL_MILLIS)
+        // Attempt 2 is sent and its outcome lost; the same pass then finds the expired row and parks it as failed.
+        assertThat(logout.relay()).isEqualTo(2)
+        onRequest = null
+
+        assertThat(state(event)).isEqualTo("failed" to 2)
+        assertThat(lastError(event)).isEqualTo("delivery attempts exhausted before the last outcome was recorded")
+        assertThat(requests.get()).isEqualTo(2)
+    }
+
+    @Test
+    fun `outcomes recorded after a lost lease do not move the counters`() {
+        val meters = SimpleMeterRegistry()
+        val logout = instance(meters = meters)
+        val event = enqueue(UUID.randomUUID())
+        onRequest = {
+            jdbc
+                .sql("update backchannel_logout_outbox set available_at = available_at + interval '1 hour' where id = :id")
+                .param("id", event)
+                .update()
+        }
+
+        assertThat(logout.relay()).isEqualTo(1)
+        status.set(SERVICE_UNAVAILABLE)
+        jdbc.sql("update backchannel_logout_outbox set available_at = clock_timestamp() where id = :id").param("id", event).update()
+        assertThat(logout.relay()).isEqualTo(1)
+
+        assertThat(requests.get()).isEqualTo(2)
+        assertThat(state(event)).isEqualTo("pending" to 2)
+        assertThat(meters.counter(DELIVERIES, "outcome", "delivered").count()).isZero()
+        assertThat(meters.counter(DELIVERIES, "outcome", "retried").count()).isZero()
+    }
+
+    private fun crashAfterClaims(
+        id: UUID,
+        claims: Int,
+    ) {
+        jdbc
+            .sql(
+                """
+                update backchannel_logout_outbox
+                set attempts = :claims, available_at = clock_timestamp() - interval '1 second'
+                where id = :id
+                """.trimIndent(),
+            ).param("claims", claims)
+            .param("id", id)
+            .update()
+    }
+
     private fun instance(
         meters: MeterRegistry = SimpleMeterRegistry(),
         maxAttempts: Int = 5,
@@ -304,6 +432,7 @@ class BackChannelLogoutTest {
         private const val PATH = "/api/v1/auth/backchannel-logout"
         private const val DELIVERIES = "auth.backchannel.logout.deliveries"
         private const val SERVICE_UNAVAILABLE = 503
+        private const val FOUND = 302
         private const val SATURATION = 300
         private const val CONCURRENT_EVENTS = 120
         private const val SERVER_THREADS = 8

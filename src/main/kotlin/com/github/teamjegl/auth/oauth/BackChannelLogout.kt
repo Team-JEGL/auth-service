@@ -90,7 +90,11 @@ class BackChannelLogout(
             .builder()
             .requestFactory(
                 JdkClientHttpRequestFactory(
-                    HttpClient.newBuilder().connectTimeout(delivery.timeout).build(),
+                    HttpClient
+                        .newBuilder()
+                        .connectTimeout(delivery.timeout)
+                        .followRedirects(HttpClient.Redirect.NEVER)
+                        .build(),
                 ).apply { setReadTimeout(delivery.timeout) },
             ).build()
     private val delivered = outcome(meters, "delivered")
@@ -141,42 +145,52 @@ class BackChannelLogout(
 
     private fun deliverNext(): Boolean {
         val claim = claim() ?: return false
+        if (claim.exhausted) {
+            // The last allowed attempt was claimed but its outcome was never recorded (e.g. the instance crashed).
+            // The claim already parked the row as failed; it is never sent again.
+            failed.increment()
+            logger.error(
+                "Back-channel logout notification {} for client {} failed permanently: {}",
+                claim.id,
+                claim.clientId,
+                EXHAUSTED,
+            )
+            return true
+        }
         val uri = destinations[claim.clientId]
         val error = if (uri == null) "client has no back-channel logout URI" else post(claim, uri)
         when {
             error == null -> {
-                jdbc
-                    .sql("delete from backchannel_logout_outbox where id = :id and available_at = :lease")
-                    .param("id", claim.id)
-                    .param("lease", claim.lease)
-                    .update()
-                delivered.increment()
+                if (record(claim, "delete from backchannel_logout_outbox")) delivered.increment()
             }
 
             uri == null || claim.attempts >= delivery.maxAttempts -> {
-                markFailed(claim, error)
-                failed.increment()
-                logger.error(
-                    "Back-channel logout notification {} for client {} failed permanently after {} attempts: {}",
-                    claim.id,
-                    claim.clientId,
-                    claim.attempts,
-                    error,
-                )
+                if (record(claim, FAIL_SQL, mapOf("error" to error.take(ERROR_LENGTH)))) {
+                    failed.increment()
+                    logger.error(
+                        "Back-channel logout notification {} for client {} failed permanently after {} attempts: {}",
+                        claim.id,
+                        claim.clientId,
+                        claim.attempts,
+                        error,
+                    )
+                }
             }
 
             else -> {
                 val backoff = delivery.backoff(claim.attempts)
-                reschedule(claim, backoff, error)
-                retried.increment()
-                logger.warn(
-                    "Back-channel logout notification {} for client {} failed on attempt {}; retrying in {}: {}",
-                    claim.id,
-                    claim.clientId,
-                    claim.attempts,
-                    backoff,
-                    error,
-                )
+                val parameters = mapOf("backoffMillis" to backoff.toMillis(), "error" to error.take(ERROR_LENGTH))
+                if (record(claim, RETRY_SQL, parameters)) {
+                    retried.increment()
+                    logger.warn(
+                        "Back-channel logout notification {} for client {} failed on attempt {}; retrying in {}: {}",
+                        claim.id,
+                        claim.clientId,
+                        claim.attempts,
+                        backoff,
+                        error,
+                    )
+                }
             }
         }
         return true
@@ -192,12 +206,18 @@ class BackChannelLogout(
                     order by available_at, id limit 1 for update skip locked
                 )
                 update backchannel_logout_outbox pending
-                set available_at = clock_timestamp() + (:leaseMillis * interval '1 millisecond'),
-                    attempts = pending.attempts + 1
+                set status = case when pending.attempts >= :maxAttempts then 'failed' else 'pending' end,
+                    last_error = case when pending.attempts >= :maxAttempts then :exhausted else pending.last_error end,
+                    attempts = case when pending.attempts >= :maxAttempts then pending.attempts else pending.attempts + 1 end,
+                    available_at = case when pending.attempts >= :maxAttempts then pending.available_at
+                        else clock_timestamp() + (:leaseMillis * interval '1 millisecond') end
                 from candidate where pending.id = candidate.id
-                returning pending.id, pending.session_id, pending.client_id, pending.attempts, pending.available_at
+                returning pending.id, pending.session_id, pending.client_id, pending.attempts, pending.available_at,
+                    pending.status
                 """.trimIndent(),
             ).param("leaseMillis", delivery.lease.toMillis())
+            .param("maxAttempts", delivery.maxAttempts)
+            .param("exhausted", EXHAUSTED)
             .query { row, _ ->
                 Claim(
                     row.getObject("id", UUID::class.java),
@@ -205,44 +225,24 @@ class BackChannelLogout(
                     row.getString("client_id"),
                     row.getInt("attempts"),
                     row.getObject("available_at", OffsetDateTime::class.java),
+                    row.getString("status") == "failed",
                 )
             }.optional()
             .orElse(null)
 
-    private fun reschedule(
+    /**
+     * Applies [statement] to the claimed row only while this instance still holds its lease. Returns false when the
+     * lease was lost to another instance, in which case the outcome is not this instance's to record.
+     */
+    private fun record(
         claim: Claim,
-        backoff: Duration,
-        error: String,
-    ) {
+        statement: String,
+        parameters: Map<String, Any> = emptyMap(),
+    ): Boolean =
         jdbc
-            .sql(
-                """
-                update backchannel_logout_outbox
-                set available_at = clock_timestamp() + (:backoffMillis * interval '1 millisecond'), last_error = :error
-                where id = :id and available_at = :lease
-                """.trimIndent(),
-            ).param("backoffMillis", backoff.toMillis())
-            .param("error", error.take(ERROR_LENGTH))
-            .param("id", claim.id)
-            .param("lease", claim.lease)
-            .update()
-    }
-
-    private fun markFailed(
-        claim: Claim,
-        error: String,
-    ) {
-        jdbc
-            .sql(
-                """
-                update backchannel_logout_outbox set status = 'failed', last_error = :error
-                where id = :id and available_at = :lease
-                """.trimIndent(),
-            ).param("error", error.take(ERROR_LENGTH))
-            .param("id", claim.id)
-            .param("lease", claim.lease)
-            .update()
-    }
+            .sql("$statement where id = :id and available_at = :lease")
+            .params(parameters + mapOf("id" to claim.id, "lease" to claim.lease))
+            .update() == 1
 
     private fun refreshBacklog() {
         jdbc
@@ -256,21 +256,26 @@ class BackChannelLogout(
             }
     }
 
-    /** Returns null when the relying party accepted the notification, otherwise a log-safe reason. */
+    /**
+     * Returns null when the relying party accepted the notification with a 2xx response, otherwise a log-safe reason.
+     * Redirects are not followed and count as failures: OIDC Back-Channel Logout only defines 200 as success.
+     */
     private fun post(
         claim: Claim,
         uri: URI,
     ): String? =
         try {
             val form = LinkedMultiValueMap<String, String>().apply { add("logout_token", logoutToken(claim)) }
-            http
-                .post()
-                .uri(uri)
-                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                .body(form)
-                .retrieve()
-                .toBodilessEntity()
-            null
+            val status =
+                http
+                    .post()
+                    .uri(uri)
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(form)
+                    .retrieve()
+                    .toBodilessEntity()
+                    .statusCode
+            if (status.is2xxSuccessful) null else "relying party responded with HTTP ${status.value()}"
         } catch (_: JOSEException) {
             "logout token signing failed"
         } catch (exception: RestClientResponseException) {
@@ -310,12 +315,18 @@ class BackChannelLogout(
         val clientId: String,
         val attempts: Int,
         val lease: OffsetDateTime,
+        val exhausted: Boolean,
     )
 
     private companion object {
         const val DELIVERY_METRIC = "auth.backchannel.logout.deliveries"
         const val OUTBOX_METRIC = "auth.backchannel.logout.outbox"
         const val ERROR_LENGTH = 200
+        const val FAIL_SQL = "update backchannel_logout_outbox set status = 'failed', last_error = :error"
+        const val RETRY_SQL =
+            "update backchannel_logout_outbox " +
+                "set available_at = clock_timestamp() + (:backoffMillis * interval '1 millisecond'), last_error = :error"
+        const val EXHAUSTED = "delivery attempts exhausted before the last outcome was recorded"
         val TOKEN_LIFETIME: Duration = Duration.ofMinutes(2)
         val logger = LoggerFactory.getLogger(BackChannelLogout::class.java)
 
