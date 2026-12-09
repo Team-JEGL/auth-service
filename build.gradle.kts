@@ -34,6 +34,7 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-flyway")
     implementation("org.springframework.boot:spring-boot-starter-kafka")
     implementation("org.springframework.boot:spring-boot-starter-validation")
+    implementation("io.micrometer:micrometer-core")
     implementation("org.jetbrains.kotlin:kotlin-reflect")
     implementation("tools.jackson.module:jackson-module-kotlin")
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
@@ -46,6 +47,7 @@ dependencies {
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.testcontainers:testcontainers-postgresql")
     testImplementation("org.testcontainers:testcontainers-kafka")
+    testImplementation("com.networknt:json-schema-validator:2.0.8")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 
     detektCli("io.gitlab.arturbosch.detekt:detekt-cli:1.23.8:all")

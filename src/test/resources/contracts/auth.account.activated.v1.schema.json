@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:auth-service:event:auth.account.activated.v1",
+  "title": "auth.account.activated.v1 — 계정 활성화됨",
+  "description": "계정이 이용 가능 상태가 됨(이메일 인증 완료 또는 소셜 가입 완료). user-service는 이 이벤트로 프로필을 생성한다(제안 — D-C03).",
+  "x-topic": "auth.account.events",
+  "x-producer": "auth-service",
+  "x-consumers": [
+    "user-service"
+  ],
+  "x-partition-key": "/data/accountId",
+  "allOf": [
+    {
+      "$ref": "urn:team-jegl:contracts:platform-common:schema:cloudevent-envelope:1"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "auth.account.activated.v1"
+    },
+    "source": {
+      "const": "/auth-service"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^account/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "dataschema": {
+      "const": "urn:team-jegl:contracts:auth-service:event:auth.account.activated.v1"
+    },
+    "data": {
+      "$ref": "#/$defs/data"
+    }
+  },
+  "$defs": {
+    "data": {
+      "type": "object",
+      "required": [
+        "accountId",
+        "activationReason",
+        "activatedAt"
+      ],
+      "properties": {
+        "accountId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "activationReason": {
+          "enum": [
+            "EMAIL_VERIFIED",
+            "SOCIAL_SIGNUP_COMPLETED"
+          ]
+        },
+        "activatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}
