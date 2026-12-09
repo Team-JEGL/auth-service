@@ -1,9 +1,7 @@
 package com.github.teamjegl.auth
 
 import com.github.teamjegl.auth.account.LoginDetails
-import com.github.teamjegl.auth.oauth.BackChannelLogout
 import com.github.teamjegl.auth.oauth.LoginSessions
-import com.github.teamjegl.auth.oauth.RevokedSession
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
 import com.nimbusds.jose.crypto.RSASSASigner
@@ -25,8 +23,6 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockingDetails
-import org.mockito.Mockito.never
-import org.mockito.Mockito.verify
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.simple.JdbcClient
@@ -98,9 +94,6 @@ class Phase04Test {
 
     @MockitoSpyBean
     private lateinit var encoder: PasswordEncoder
-
-    @MockitoSpyBean
-    private lateinit var backChannelLogout: BackChannelLogout
 
     @Autowired
     private lateinit var loginSessions: LoginSessions
@@ -193,7 +186,7 @@ class Phase04Test {
             .isEqualTo(claims.getStringClaim("sid"))
         assertThat(refresh(old).first).isEqualTo(400)
         assertThat(refresh(replacement).first).isEqualTo(400)
-        verify(backChannelLogout).send(RevokedSession(UUID.fromString(claims.getStringClaim("sid")), "web-bff"))
+        assertThat(queuedLogouts(UUID.fromString(claims.getStringClaim("sid")))).isEqualTo(1)
     }
 
     @Test
@@ -235,8 +228,8 @@ class Phase04Test {
         assertThat(revoke(path, access)).isEqualTo(401)
         val secondAccess = second.get("access_token").asText()
         assertThat(revoke(path, secondAccess)).isEqualTo(204)
-        verify(backChannelLogout).send(RevokedSession(UUID.fromString(sid), "web-bff"))
-        verify(backChannelLogout).send(RevokedSession(UUID.fromString(signedClaims(secondAccess).getStringClaim("sid")), "web-bff"))
+        assertThat(queuedLogouts(UUID.fromString(sid))).isEqualTo(1)
+        assertThat(queuedLogouts(UUID.fromString(signedClaims(secondAccess).getStringClaim("sid")))).isEqualTo(1)
         assertThat(refresh(second.get("refresh_token").asText()).first).isEqualTo(400)
         assertThat(refresh(other.get("refresh_token").asText()).first).isEqualTo(200)
     }
@@ -251,7 +244,7 @@ class Phase04Test {
             it.setRollbackOnly()
         }
 
-        verify(backChannelLogout, never()).send(RevokedSession(sid, "web-bff"))
+        assertThat(queuedLogouts(sid)).isZero()
         assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(200)
     }
 
@@ -576,7 +569,7 @@ class Phase04Test {
         assertThat(revokeRefresh(revokedFirst)).isEqualTo(200)
         assertThat(refresh(revokedFirst).first).isEqualTo(400)
         val sid = UUID.fromString(signedClaims(tokens.get("access_token").asText()).getStringClaim("sid"))
-        verify(backChannelLogout).send(RevokedSession(sid, "web-bff"))
+        assertThat(queuedLogouts(sid)).isEqualTo(1)
 
         val rotatedFirst = newSession().second.get("refresh_token").asText()
         val rotated = refresh(rotatedFirst)
@@ -585,6 +578,13 @@ class Phase04Test {
         assertThat(revokeRefresh(rotatedFirst)).isEqualTo(200)
         assertThat(refresh(replacement).first).isEqualTo(400)
     }
+
+    private fun queuedLogouts(sid: UUID): Int =
+        jdbc
+            .sql("select count(*) from backchannel_logout_outbox where session_id = :sid and client_id = 'web-bff'")
+            .param("sid", sid)
+            .query(Int::class.java)
+            .single()
 
     private fun revokeRefresh(token: String): Int =
         mvc
@@ -612,7 +612,7 @@ class Phase04Test {
         assertThat(session.isInvalid).isTrue()
         assertThat(refresh(tokens.get("refresh_token").asText()).first).isEqualTo(400)
         val sid = UUID.fromString(signedClaims(tokens.get("access_token").asText()).getStringClaim("sid"))
-        verify(backChannelLogout).send(RevokedSession(sid, "web-bff"))
+        assertThat(queuedLogouts(sid)).isEqualTo(1)
     }
 
     @Test
@@ -1037,6 +1037,8 @@ class Phase04Test {
                 "auth.oauth.clients[0].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
                 "auth.oauth.clients[0].redirect-uri" to REDIRECT,
                 "auth.oauth.clients[0].post-logout-redirect-uri" to LOGOUT_REDIRECT,
+                // Unreachable on purpose: notifications stay in the outbox so the tests can observe them.
+                "auth.oauth.clients[0].back-channel-logout-uri" to "https://127.0.0.1:1/backchannel-logout",
                 "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,auth.session:manage,user.profile:read",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.account.minimum-password-length" to "12",

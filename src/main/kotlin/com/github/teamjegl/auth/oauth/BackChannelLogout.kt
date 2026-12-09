@@ -8,108 +8,291 @@ import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
+import io.micrometer.core.instrument.Counter
+import io.micrometer.core.instrument.Gauge
+import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Metrics
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
+import org.springframework.beans.factory.ObjectProvider
+import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.context.ApplicationEventPublisher
 import org.springframework.http.MediaType
 import org.springframework.http.client.JdkClientHttpRequestFactory
 import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import org.springframework.transaction.event.TransactionalEventListener
 import org.springframework.util.LinkedMultiValueMap
+import org.springframework.web.client.ResourceAccessException
 import org.springframework.web.client.RestClient
+import org.springframework.web.client.RestClientException
+import org.springframework.web.client.RestClientResponseException
 import java.net.URI
 import java.net.http.HttpClient
 import java.time.Duration
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-internal data class RevokedSession(
-    val sid: UUID,
-    val clientId: String,
-)
+/** Published after back-channel logout notifications were written to the outbox. */
+internal object BackChannelLogoutQueued
 
+/**
+ * Relays OIDC Back-Channel Logout notifications from the durable `backchannel_logout_outbox` table.
+ *
+ * Rows are claimed one at a time with `FOR UPDATE SKIP LOCKED` and a lease stored in `available_at`, so several
+ * instances never deliver the same row concurrently and a row abandoned by a crashed or stopped instance becomes
+ * claimable again once its lease expires. The row id is the logout token `jti` and stays the same across retries.
+ */
 @Component
 class BackChannelLogout(
     private val policy: OAuthPolicy,
     private val key: RSAKey,
+    private val jdbc: JdbcClient,
+    meters: MeterRegistry,
 ) : DisposableBean {
-    private val delivery =
+    @Autowired
+    constructor(
+        policy: OAuthPolicy,
+        key: RSAKey,
+        jdbc: JdbcClient,
+        meters: ObjectProvider<MeterRegistry>,
+    ) : this(policy, key, jdbc, meters.getIfAvailable { Metrics.globalRegistry })
+
+    private val delivery = policy.backChannelLogout
+    private val destinations = policy.clients.mapNotNull { client -> client.backChannelLogoutUri?.let { client.id to it } }.toMap()
+    private val stopping = AtomicBoolean(false)
+    private val wakeups =
         ThreadPoolExecutor(
-            2,
-            2,
+            1,
+            1,
             0,
             TimeUnit.SECONDS,
-            ArrayBlockingQueue(128),
+            ArrayBlockingQueue(1),
             Thread
                 .ofPlatform()
                 .daemon()
                 .name("backchannel-logout-", 0)
                 .factory(),
+            // A dropped wake-up loses nothing: the notification is already stored and the poller picks it up.
+            ThreadPoolExecutor.DiscardPolicy(),
         )
-    private val destinations = policy.clients.mapNotNull { client -> client.backChannelLogoutUri?.let { client.id to it } }.toMap()
     private val http =
         RestClient
             .builder()
             .requestFactory(
                 JdkClientHttpRequestFactory(
-                    HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build(),
-                ).apply { setReadTimeout(Duration.ofSeconds(2)) },
+                    HttpClient.newBuilder().connectTimeout(delivery.timeout).build(),
+                ).apply { setReadTimeout(delivery.timeout) },
             ).build()
+    private val delivered = outcome(meters, "delivered")
+    private val retried = outcome(meters, "retried")
+    private val failed = outcome(meters, "failed")
+    private val pendingRows = AtomicLong()
+    private val failedRows = AtomicLong()
 
-    @TransactionalEventListener
-    internal fun send(session: RevokedSession) {
-        val uri = destinations[session.clientId] ?: return
+    init {
+        Gauge
+            .builder(OUTBOX_METRIC, pendingRows) { it.get().toDouble() }
+            .tag("status", "pending")
+            .description("Back-channel logout notifications waiting for delivery")
+            .register(meters)
+        Gauge
+            .builder(OUTBOX_METRIC, failedRows) { it.get().toDouble() }
+            .tag("status", "failed")
+            .description("Back-channel logout notifications that exhausted their delivery attempts")
+            .register(meters)
+    }
+
+    internal val destinationClients: Collection<String> get() = destinations.keys
+
+    @TransactionalEventListener(classes = [BackChannelLogoutQueued::class], fallbackExecution = true)
+    internal fun wake() {
+        if (stopping.get()) return
         try {
-            delivery.execute { deliver(session, uri) }
+            wakeups.execute(::relay)
         } catch (_: RejectedExecutionException) {
-            logger.warn("Back-channel logout delivery queue did not accept a session")
+            // Shutting down; the stored notification is resumed by the next running instance.
         }
+    }
+
+    /** Delivers due notifications. Returns how many rows were processed. */
+    @Scheduled(fixedDelayString = "\${auth.oauth.back-channel-logout.poll-delay:1s}")
+    fun relay(): Int {
+        var processed = 0
+        while (processed < delivery.batchSize && !stopping.get() && deliverNext()) processed++
+        refreshBacklog()
+        return processed
     }
 
     override fun destroy() {
-        delivery.shutdown()
+        stopping.set(true)
+        wakeups.shutdown()
+        if (!wakeups.awaitTermination(delivery.timeout.multipliedBy(2).toMillis(), TimeUnit.MILLISECONDS)) wakeups.shutdownNow()
     }
 
-    private fun deliver(
-        session: RevokedSession,
-        uri: URI,
-    ) {
-        try {
-            val form = LinkedMultiValueMap<String, String>().apply { add("logout_token", logoutToken(session)) }
-            val status =
-                http
-                    .post()
-                    .uri(uri)
-                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                    .body(form)
-                    .retrieve()
-                    .toBodilessEntity()
-                    .statusCode
-            if (!status.is2xxSuccessful) logger.warn("Back-channel logout delivery was not accepted")
-        } catch (_: JOSEException) {
-            logger.error("Back-channel logout token signing failed")
-        } catch (_: RuntimeException) {
-            logger.warn("Back-channel logout delivery failed")
+    private fun deliverNext(): Boolean {
+        val claim = claim() ?: return false
+        val uri = destinations[claim.clientId]
+        val error = if (uri == null) "client has no back-channel logout URI" else post(claim, uri)
+        when {
+            error == null -> {
+                jdbc
+                    .sql("delete from backchannel_logout_outbox where id = :id and available_at = :lease")
+                    .param("id", claim.id)
+                    .param("lease", claim.lease)
+                    .update()
+                delivered.increment()
+            }
+
+            uri == null || claim.attempts >= delivery.maxAttempts -> {
+                markFailed(claim, error)
+                failed.increment()
+                logger.error(
+                    "Back-channel logout notification {} for client {} failed permanently after {} attempts: {}",
+                    claim.id,
+                    claim.clientId,
+                    claim.attempts,
+                    error,
+                )
+            }
+
+            else -> {
+                val backoff = delivery.backoff(claim.attempts)
+                reschedule(claim, backoff, error)
+                retried.increment()
+                logger.warn(
+                    "Back-channel logout notification {} for client {} failed on attempt {}; retrying in {}: {}",
+                    claim.id,
+                    claim.clientId,
+                    claim.attempts,
+                    backoff,
+                    error,
+                )
+            }
         }
+        return true
     }
 
-    private fun logoutToken(session: RevokedSession): String {
+    private fun claim(): Claim? =
+        jdbc
+            .sql(
+                """
+                with candidate as (
+                    select id from backchannel_logout_outbox
+                    where status = 'pending' and available_at <= clock_timestamp()
+                    order by available_at, id limit 1 for update skip locked
+                )
+                update backchannel_logout_outbox pending
+                set available_at = clock_timestamp() + (:leaseMillis * interval '1 millisecond'),
+                    attempts = pending.attempts + 1
+                from candidate where pending.id = candidate.id
+                returning pending.id, pending.session_id, pending.client_id, pending.attempts, pending.available_at
+                """.trimIndent(),
+            ).param("leaseMillis", delivery.lease.toMillis())
+            .query { row, _ ->
+                Claim(
+                    row.getObject("id", UUID::class.java),
+                    row.getObject("session_id", UUID::class.java),
+                    row.getString("client_id"),
+                    row.getInt("attempts"),
+                    row.getObject("available_at", OffsetDateTime::class.java),
+                )
+            }.optional()
+            .orElse(null)
+
+    private fun reschedule(
+        claim: Claim,
+        backoff: Duration,
+        error: String,
+    ) {
+        jdbc
+            .sql(
+                """
+                update backchannel_logout_outbox
+                set available_at = clock_timestamp() + (:backoffMillis * interval '1 millisecond'), last_error = :error
+                where id = :id and available_at = :lease
+                """.trimIndent(),
+            ).param("backoffMillis", backoff.toMillis())
+            .param("error", error.take(ERROR_LENGTH))
+            .param("id", claim.id)
+            .param("lease", claim.lease)
+            .update()
+    }
+
+    private fun markFailed(
+        claim: Claim,
+        error: String,
+    ) {
+        jdbc
+            .sql(
+                """
+                update backchannel_logout_outbox set status = 'failed', last_error = :error
+                where id = :id and available_at = :lease
+                """.trimIndent(),
+            ).param("error", error.take(ERROR_LENGTH))
+            .param("id", claim.id)
+            .param("lease", claim.lease)
+            .update()
+    }
+
+    private fun refreshBacklog() {
+        jdbc
+            .sql("select status, count(*) as total from backchannel_logout_outbox group by status")
+            .query { row, _ -> row.getString("status") to row.getLong("total") }
+            .list()
+            .toMap()
+            .let { counts ->
+                pendingRows.set(counts["pending"] ?: 0)
+                failedRows.set(counts["failed"] ?: 0)
+            }
+    }
+
+    /** Returns null when the relying party accepted the notification, otherwise a log-safe reason. */
+    private fun post(
+        claim: Claim,
+        uri: URI,
+    ): String? =
+        try {
+            val form = LinkedMultiValueMap<String, String>().apply { add("logout_token", logoutToken(claim)) }
+            http
+                .post()
+                .uri(uri)
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .body(form)
+                .retrieve()
+                .toBodilessEntity()
+            null
+        } catch (_: JOSEException) {
+            "logout token signing failed"
+        } catch (exception: RestClientResponseException) {
+            "relying party responded with HTTP ${exception.statusCode.value()}"
+        } catch (_: ResourceAccessException) {
+            "relying party could not be reached"
+        } catch (_: RestClientException) {
+            "delivery failed"
+        }
+
+    private fun logoutToken(claim: Claim): String {
         val now = Instant.now()
         val claims =
             JWTClaimsSet
                 .Builder()
                 .issuer(policy.issuer.toString())
-                .audience(session.clientId)
+                .audience(claim.clientId)
                 .issueTime(Date.from(now))
                 .expirationTime(Date.from(now.plus(TOKEN_LIFETIME)))
-                .jwtID(UUID.randomUUID().toString())
-                .claim("sid", session.sid.toString())
+                // Stable across retries so the relying party can drop redeliveries of the same event.
+                .jwtID(claim.id.toString())
+                .claim("sid", claim.sid.toString())
                 .claim("events", mapOf("http://schemas.openid.net/event/backchannel-logout" to emptyMap<String, String>()))
                 .build()
         val header =
@@ -121,9 +304,30 @@ class BackChannelLogout(
         return SignedJWT(header, claims).apply { sign(RSASSASigner(key)) }.serialize()
     }
 
+    private data class Claim(
+        val id: UUID,
+        val sid: UUID,
+        val clientId: String,
+        val attempts: Int,
+        val lease: OffsetDateTime,
+    )
+
     private companion object {
+        const val DELIVERY_METRIC = "auth.backchannel.logout.deliveries"
+        const val OUTBOX_METRIC = "auth.backchannel.logout.outbox"
+        const val ERROR_LENGTH = 200
         val TOKEN_LIFETIME: Duration = Duration.ofMinutes(2)
         val logger = LoggerFactory.getLogger(BackChannelLogout::class.java)
+
+        fun outcome(
+            meters: MeterRegistry,
+            outcome: String,
+        ): Counter =
+            Counter
+                .builder(DELIVERY_METRIC)
+                .tag("outcome", outcome)
+                .description("Back-channel logout delivery attempts by outcome")
+                .register(meters)
     }
 }
 
@@ -131,29 +335,38 @@ class BackChannelLogout(
 class SessionRevocations(
     private val jdbc: JdbcClient,
     private val events: ApplicationEventPublisher,
+    private val logout: BackChannelLogout,
 ) {
+    /**
+     * Revokes matching sessions and, in the same statement and therefore the same transaction, stores one
+     * back-channel logout notification per revoked OIDC session of a client with a back-channel logout URI.
+     */
     internal fun mark(
         condition: String,
         parameters: Map<String, Any>,
     ): Boolean {
-        val changed =
+        val clients = logout.destinationClients.toList()
+        val destination = if (clients.isEmpty()) "false" else "registered_client_id in (:clients)"
+        val result =
             jdbc
                 .sql(
                     """
-                    update oauth2_authorization set session_revoked = true
-                    where not session_revoked and ($condition)
-                    returning session_id, registered_client_id, oidc_id_token_issued_at
+                    with revoked as (
+                        update oauth2_authorization set session_revoked = true
+                        where not session_revoked and ($condition)
+                        returning session_id, registered_client_id, oidc_id_token_issued_at
+                    ), queued as (
+                        insert into backchannel_logout_outbox (id, session_id, client_id)
+                        select gen_random_uuid(), session_id, registered_client_id from revoked
+                        where session_id is not null and oidc_id_token_issued_at is not null and $destination
+                        returning id
+                    )
+                    select (select count(*) from revoked) as revoked, (select count(*) from queued) as queued
                     """.trimIndent(),
-                ).params(parameters)
-                .query { row, _ ->
-                    val sid = row.getObject("session_id", UUID::class.java)
-                    if (sid != null && row.getTimestamp("oidc_id_token_issued_at") != null) {
-                        RevokedSession(sid, row.getString("registered_client_id"))
-                    } else {
-                        null
-                    }
-                }.list()
-        changed.filterNotNull().forEach(events::publishEvent)
-        return changed.isNotEmpty()
+                ).params(if (clients.isEmpty()) parameters else parameters + ("clients" to clients))
+                .query { row, _ -> row.getLong("revoked") to row.getLong("queued") }
+                .single()
+        if (result.second > 0) events.publishEvent(BackChannelLogoutQueued)
+        return result.first > 0
     }
 }

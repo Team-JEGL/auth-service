@@ -59,7 +59,35 @@ data class OAuthPolicy(
     val issuer: URI,
     val signingJwk: Path,
     val clients: List<Client>,
+    val backChannelLogout: BackChannelLogoutDelivery = BackChannelLogoutDelivery(),
 ) {
+    /** Retry policy of the durable back-channel logout outbox. */
+    data class BackChannelLogoutDelivery(
+        val maxAttempts: Int = 8,
+        val initialBackoff: Duration = Duration.ofSeconds(1),
+        val maxBackoff: Duration = Duration.ofMinutes(5),
+        val lease: Duration = Duration.ofSeconds(30),
+        val timeout: Duration = Duration.ofSeconds(2),
+        val batchSize: Int = 100,
+    ) {
+        init {
+            require(maxAttempts >= 1 && batchSize >= 1)
+            require(!initialBackoff.isNegative && !initialBackoff.isZero && maxBackoff >= initialBackoff)
+            require(!timeout.isNegative && !timeout.isZero)
+            require(lease > timeout.multipliedBy(2)) { "lease must exceed the HTTP connect and read timeouts" }
+        }
+
+        /** Delay before the next attempt after [attempts] failed ones: initial, 2x, 4x, ... capped at [maxBackoff]. */
+        fun backoff(attempts: Int): Duration {
+            val delay = initialBackoff.multipliedBy(1L shl (attempts - 1).coerceIn(0, MAX_DOUBLINGS))
+            return if (delay > maxBackoff) maxBackoff else delay
+        }
+
+        private companion object {
+            const val MAX_DOUBLINGS = 30
+        }
+    }
+
     data class Client(
         val id: String,
         val jwksUri: URI,
