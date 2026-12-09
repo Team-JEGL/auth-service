@@ -32,6 +32,14 @@ class VerificationEmailOutbox(
         } catch (_: RestClientException) {
             logger.warn("Verification email delivery failed for outbox entry {}", delivery.id)
             return
+        } catch (
+            @Suppress("TooGenericExceptionCaught") unexpected: RuntimeException,
+        ) {
+            // Unexpected failures (e.g. the JDK rejecting a header value) can quote the bearer token or the link in
+            // their message. Log the type only and keep the entry for a retry instead of letting the scheduler log
+            // the exception.
+            logger.error("Verification email delivery failed unexpectedly for outbox entry {}: {}", delivery.id, unexpected.javaClass.name)
+            return
         }
         jdbc
             .sql("delete from verification_email_outbox where id = :id and available_at = :lease")

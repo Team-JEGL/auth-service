@@ -9,6 +9,7 @@ import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.http.MediaType
+import org.springframework.http.client.ClientHttpResponse
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientException
 import tools.jackson.core.JacksonException
@@ -115,15 +116,20 @@ class ServiceAccessTokens(
                 .contentType(MediaType.APPLICATION_FORM_URLENCODED)
                 .accept(MediaType.APPLICATION_JSON)
                 .opaqueBody(form)
-                .exchange { _, result ->
-                    val status = result.statusCode
-                    // Error bodies and headers are never read, so they cannot reach exception messages or causes.
-                    if (!status.is2xxSuccessful) {
-                        throw ServiceTokenException("Token endpoint rejected the $clientId request with status ${status.value()}")
-                    }
-                    read(result.body.readNBytes(MAXIMUM_RESPONSE_BYTES))
-                }
+                .exchange { _, result -> read(result) }
         return response?.let { parse(it, now) } ?: throw unusable()
+    }
+
+    private fun read(result: ClientHttpResponse): Map<String, Any?>? {
+        val status = result.statusCode
+        // Error bodies and headers are never read, so they cannot reach exception messages or causes.
+        if (!status.is2xxSuccessful) {
+            throw ServiceTokenException("Token endpoint rejected the $clientId request with status ${status.value()}")
+        }
+        // One byte past the cap tells an oversized response apart; its prefix may still parse, so reject it.
+        val body = result.body.readNBytes(MAXIMUM_RESPONSE_BYTES + 1)
+        if (body.size > MAXIMUM_RESPONSE_BYTES) throw unusable()
+        return read(body)
     }
 
     // Parse failures are reported without a cause: parser messages can quote the response, which holds the token.
@@ -139,7 +145,9 @@ class ServiceAccessTokens(
         response: Map<String, Any?>,
         now: Instant,
     ): Cached? {
-        val value = (response["access_token"] as? String)?.takeIf { it.isNotBlank() }
+        // The value goes into an Authorization header; anything outside RFC 6750 b64token (e.g. a decoded newline)
+        // would make the HTTP client throw with the whole header value in its message.
+        val value = (response["access_token"] as? String)?.takeIf { it.length <= MAXIMUM_TOKEN_LENGTH && B64TOKEN.matches(it) }
         val seconds = (response["expires_in"] as? Number)?.toLong()?.takeIf { it > 0 }
         val bearer = (response["token_type"] as? String).equals("Bearer", ignoreCase = true)
         val scoped = (response["scope"] as? String)?.split(' ')?.contains(scope) ?: true
@@ -180,6 +188,8 @@ class ServiceAccessTokens(
         const val ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
         val ASSERTION_LIFETIME: Duration = Duration.ofMinutes(1)
         const val MAXIMUM_RESPONSE_BYTES = 64 * 1024
+        const val MAXIMUM_TOKEN_LENGTH = 4096
+        val B64TOKEN = Regex("[A-Za-z0-9._~+/-]+=*")
         val MAPPER: JsonMapper = JsonMapper.shared()
         val RESPONSE_TYPE = object : TypeReference<Map<String, Any?>>() {}
     }

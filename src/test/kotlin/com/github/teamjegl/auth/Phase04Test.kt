@@ -1,6 +1,10 @@
 package com.github.teamjegl.auth
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import com.github.teamjegl.auth.account.LoginDetails
+import com.github.teamjegl.auth.account.ServiceAccessTokens
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
 import com.nimbusds.jose.crypto.RSASSASigner
@@ -22,6 +26,7 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockingDetails
+import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.simple.JdbcClient
@@ -92,6 +97,9 @@ class Phase04Test {
 
     @MockitoSpyBean
     private lateinit var encoder: PasswordEncoder
+
+    @MockitoSpyBean
+    private lateinit var serviceTokens: ServiceAccessTokens
 
     private lateinit var mvc: MockMvc
 
@@ -675,6 +683,38 @@ class Phase04Test {
     }
 
     @Test
+    fun `an unexpected delivery failure keeps the outbox entry and logs no secret`() {
+        val logs = ListAppender<ILoggingEvent>().apply { start() }
+        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger
+        val armed = AtomicBoolean(true)
+        // A header value the JDK client rejects with an IllegalArgumentException quoting it.
+        doAnswer { invocation ->
+            if (armed.getAndSet(false)) "$HEADER_SECRET\nInjected: header" else invocation.callRealMethod()
+        }.`when`(serviceTokens).current()
+        root.addAppender(logs)
+        try {
+            val address = "unexpected-${UUID.randomUUID()}@example.test"
+            val registration = accountResponse("/api/v1/accounts", """{"email":"$address","password":"$PASSWORD"}""", serviceToken())
+            assertThat(registration.status).isEqualTo(202)
+            val key = requireNotNull(unexpectedMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS))
+            val failure =
+                logs.list.single { it.formattedMessage.startsWith("Verification email delivery failed unexpectedly") }
+            assertThat(failure.formattedMessage).contains(IllegalArgumentException::class.java.name)
+            assertThat(failure.throwableProxy).isNull()
+            val failedId = failure.argumentArray.first().toString()
+            assertThat(failedId).isEqualTo(key)
+            logs.list.forEach { event ->
+                val proxies = generateSequence(event.throwableProxy) { it.cause }.toList()
+                val texts = listOf(event.formattedMessage) + proxies.mapNotNull { it.message } + event.argumentArray.orEmpty().map { "$it" }
+                texts.forEach { text -> assertThat(text).doesNotContain(HEADER_SECRET) }
+            }
+        } finally {
+            root.detachAppender(logs)
+            armed.set(false)
+        }
+    }
+
+    @Test
     fun `locked and missing accounts both verify the dummy hash`() {
         val address = "locked-${UUID.randomUUID()}@example.test"
         val accountHash = requireNotNull(encoder.encode(PASSWORD))
@@ -945,6 +985,7 @@ class Phase04Test {
         private const val SERVICE_UNAVAILABLE = 503
         private const val FOUND = 302
         private const val OUTBOX_POLL_MILLIS = 50L
+        private const val HEADER_SECRET = "synthetic-unexpected-header-secret"
         private val verifier = "K".repeat(43)
         private val signingKey =
             RSAKeyGenerator(
@@ -966,6 +1007,7 @@ class Phase04Test {
         private val failOutboxMail = AtomicBoolean(true)
         private val redirectedMail = LinkedBlockingQueue<Pair<String, Boolean>>()
         private val redirectOutboxMail = AtomicBoolean(true)
+        private val unexpectedMail = LinkedBlockingQueue<String>()
         private val stub =
             HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
                 createContext("/api/v1/emails") { exchange ->
@@ -977,6 +1019,11 @@ class Phase04Test {
                             return@use
                         }
                         val isOutboxTest = body.contains("\"recipient\":\"outbox-")
+                        if (body.contains("\"recipient\":\"unexpected-")) {
+                            it.sendResponseHeaders(202, -1)
+                            unexpectedMail.add(it.requestHeaders.getFirst("Idempotency-Key"))
+                            return@use
+                        }
                         if (body.contains("\"recipient\":\"redirect-")) {
                             val redirect = redirectOutboxMail.getAndSet(false)
                             if (redirect) it.responseHeaders.add("Location", "/api/v1/emails-moved")

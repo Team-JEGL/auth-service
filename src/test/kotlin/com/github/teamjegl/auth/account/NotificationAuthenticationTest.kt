@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientException
+import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
@@ -44,6 +45,8 @@ class NotificationAuthenticationTest {
     @Volatile private var mailFailure: Int? = null
 
     @Volatile private var malformedToken = false
+
+    @Volatile private var tokenBody: String? = null
 
     @Volatile private var tokenLifetime = 900L
 
@@ -270,6 +273,58 @@ class NotificationAuthenticationTest {
     }
 
     @Test
+    fun `access tokens outside the RFC 6750 b64token syntax are rejected before use`() {
+        val invalid =
+            listOf(
+                "$TOKEN_SECRET\nInjected: header",
+                "$TOKEN_SECRET\r",
+                "$TOKEN_SECRET\u0000",
+                "$TOKEN_SECRET with-space",
+                "$TOKEN_SECRET@",
+                "$TOKEN_SECRET=padding-inside",
+                "=$TOKEN_SECRET",
+                "$TOKEN_SECRET\u00e9",
+                TOKEN_SECRET + "a".repeat(4097 - TOKEN_SECRET.length),
+            )
+        invalid.forEach { value ->
+            tokenBody = tokenResponse(value)
+            val logs = captureLogs()
+            val failure = runCatching { mail().sendTo("control@example.test") }.exceptionOrNull()
+
+            assertThat(failure).isInstanceOf(ServiceTokenException::class.java).hasNoCause()
+            assertThat(failure?.message).doesNotContain(TOKEN_SECRET)
+            assertNoSecrets(logs, failure)
+            assertThat(logs.list.map { it.formattedMessage }).noneSatisfy { assertThat(it).contains(TOKEN_SECRET) }
+        }
+        assertThat(mailAuthorizations).isEmpty()
+    }
+
+    @Test
+    fun `access tokens using the whole b64token alphabet up to the length limit are accepted`() {
+        val alphabet = "AZaz09-._~+/"
+        listOf("$alphabet==", alphabet + "a".repeat(4096 - alphabet.length)).forEach { value ->
+            tokenBody = tokenResponse(value)
+            mail().sendTo("alphabet@example.test")
+            assertThat(mailAuthorizations.last()).isEqualTo("Bearer $value")
+        }
+    }
+
+    @Test
+    fun `token responses are accepted up to exactly 64 KiB`() {
+        tokenBody = padded(tokenResponse("access-padded"), 64 * 1024)
+        assertThat(tokens().current()).isEqualTo("access-padded")
+    }
+
+    @Test
+    fun `token responses over 64 KiB are rejected even when their prefix parses`() {
+        tokenBody = padded(tokenResponse("access-padded"), 64 * 1024 + 1)
+        val failure = runCatching { tokens().current() }.exceptionOrNull()
+
+        assertThat(failure).isInstanceOf(ServiceTokenException::class.java).hasNoCause()
+        assertThat(failure?.message).doesNotContain("access-padded")
+    }
+
+    @Test
     fun `token endpoint failures surface as retryable client errors without secrets`() {
         tokenStatus = 401
         val logs = captureLogs()
@@ -359,7 +414,9 @@ class NotificationAuthenticationTest {
                     }
             tokenRequests.add(form)
             val body =
-                if (malformedToken) {
+                if (tokenBody != null) {
+                    requireNotNull(tokenBody)
+                } else if (malformedToken) {
                     """{"access_token":"$ERROR_BODY_MARKER","""
                 } else if (tokenStatus == 200) {
                     val scope = grantedScope?.let { scope -> ""","scope":"$scope"""" }.orEmpty()
@@ -390,6 +447,15 @@ class NotificationAuthenticationTest {
                 it.responseBody.write(bytes)
             }
         }
+
+    private fun tokenResponse(value: String) =
+        """{"access_token":${MAPPER.writeValueAsString(value)},"token_type":"Bearer","expires_in":900}"""
+
+    // Trailing whitespace keeps the JSON valid, so only the size decides.
+    private fun padded(
+        json: String,
+        bytes: Int,
+    ) = json + " ".repeat(bytes - json.toByteArray().size)
 
     private fun captureLogs(): ListAppender<ILoggingEvent> {
         val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger
@@ -434,6 +500,8 @@ class NotificationAuthenticationTest {
         const val ERROR_HEADER_MARKER = "synthetic-error-header-secret"
         const val VERIFICATION_TOKEN = "synthetic-verification-token"
         const val DEBUG_CANARY = "converter-body-canary"
+        const val TOKEN_SECRET = "synthetic-control-token-secret"
+        val MAPPER: JsonMapper = JsonMapper.shared()
         val DEBUG_LOGGERS = listOf(org.slf4j.Logger.ROOT_LOGGER_NAME, "org.springframework")
     }
 }
