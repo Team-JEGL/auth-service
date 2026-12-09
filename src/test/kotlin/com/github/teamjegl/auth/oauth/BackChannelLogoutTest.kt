@@ -316,7 +316,7 @@ class BackChannelLogoutTest {
     @Test
     fun `outcomes recorded after a lost lease do not move the counters`() {
         val meters = SimpleMeterRegistry()
-        val logout = instance(meters = meters)
+        val logout = instance(meters = meters, maxAttempts = 3)
         val event = enqueue(UUID.randomUUID())
         onRequest = {
             jdbc
@@ -329,11 +329,65 @@ class BackChannelLogoutTest {
         status.set(SERVICE_UNAVAILABLE)
         jdbc.sql("update backchannel_logout_outbox set available_at = clock_timestamp() where id = :id").param("id", event).update()
         assertThat(logout.relay()).isEqualTo(1)
+        // The third attempt is the last one, so its lost outcome would have been recorded as failed.
+        jdbc.sql("update backchannel_logout_outbox set available_at = clock_timestamp() where id = :id").param("id", event).update()
+        assertThat(logout.relay()).isEqualTo(1)
 
-        assertThat(requests.get()).isEqualTo(2)
-        assertThat(state(event)).isEqualTo("pending" to 2)
+        assertThat(requests.get()).isEqualTo(3)
+        assertThat(state(event)).isEqualTo("pending" to 3)
         assertThat(meters.counter(DELIVERIES, "outcome", "delivered").count()).isZero()
         assertThat(meters.counter(DELIVERIES, "outcome", "retried").count()).isZero()
+        assertThat(meters.counter(DELIVERIES, "outcome", "failed").count()).isZero()
+    }
+
+    @Test
+    fun `a late 2xx from a worker whose last attempt was parked as failed by another worker is ignored`() {
+        assertLateOutcomeIsIgnored(200)
+    }
+
+    @Test
+    fun `a late failure from a worker whose last attempt was parked as failed by another worker is ignored`() {
+        assertLateOutcomeIsIgnored(SERVICE_UNAVAILABLE)
+    }
+
+    /**
+     * Worker A claims the last attempt and gets an answer, but stalls before recording it (e.g. a long GC pause).
+     * Its lease expires, worker B claims the row through the normal claim path and parks it as failed, and only
+     * then does A record its late outcome. A must not delete or re-mark the parked row, nor move its counters.
+     */
+    private fun assertLateOutcomeIsIgnored(code: Int) {
+        val workerMeters = SimpleMeterRegistry()
+        val otherMeters = SimpleMeterRegistry()
+        val worker = instance(meters = workerMeters, maxAttempts = 1)
+        val other = instance(meters = otherMeters, maxAttempts = 1)
+        val event = enqueue(UUID.randomUUID())
+        status.set(code)
+        val answered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        worker.beforeOutcome = {
+            answered.countDown()
+            resume.await(HOLD_SECONDS, TimeUnit.SECONDS)
+        }
+        val late = CompletableFuture.supplyAsync { worker.relay() }
+        assertThat(answered.await(HOLD_SECONDS, TimeUnit.SECONDS)).isTrue()
+        assertThat(state(event)).isEqualTo("pending" to 1)
+
+        val deadline = System.nanoTime() + Duration.ofSeconds(DRAIN_SECONDS).toNanos()
+        while (other.relay() == 0 && System.nanoTime() < deadline) Thread.sleep(POLL_MILLIS)
+        assertThat(state(event)).isEqualTo("failed" to 1)
+        assertThat(lastError(event)).isEqualTo("delivery attempts exhausted before the last outcome was recorded")
+        resume.countDown()
+        assertThat(late.get(HOLD_SECONDS, TimeUnit.SECONDS)).isEqualTo(1)
+
+        assertThat(rows()).isEqualTo(1)
+        assertThat(state(event)).isEqualTo("failed" to 1)
+        assertThat(lastError(event)).isEqualTo("delivery attempts exhausted before the last outcome was recorded")
+        assertThat(requests.get()).isEqualTo(1)
+        listOf("delivered", "retried", "failed").forEach { outcome ->
+            assertThat(workerMeters.counter(DELIVERIES, "outcome", outcome).count()).isZero()
+        }
+        assertThat(otherMeters.counter(DELIVERIES, "outcome", "failed").count()).isEqualTo(1.0)
+        assertThat(otherMeters.counter(DELIVERIES, "outcome", "delivered").count()).isZero()
     }
 
     private fun crashAfterClaims(

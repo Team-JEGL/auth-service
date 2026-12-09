@@ -70,6 +70,10 @@ class BackChannelLogout(
     private val delivery = policy.backChannelLogout
     private val destinations = policy.clients.mapNotNull { client -> client.backChannelLogoutUri?.let { client.id to it } }.toMap()
     private val stopping = AtomicBoolean(false)
+
+    /** Test seam: runs after the relying party answered and before the outcome is recorded. */
+    @Volatile
+    internal var beforeOutcome: (() -> Unit)? = null
     private val wakeups =
         ThreadPoolExecutor(
             1,
@@ -159,6 +163,7 @@ class BackChannelLogout(
         }
         val uri = destinations[claim.clientId]
         val error = if (uri == null) "client has no back-channel logout URI" else post(claim, uri)
+        beforeOutcome?.invoke()
         when {
             error == null -> {
                 if (record(claim, "delete from backchannel_logout_outbox")) delivered.increment()
@@ -209,7 +214,9 @@ class BackChannelLogout(
                 set status = case when pending.attempts >= :maxAttempts then 'failed' else 'pending' end,
                     last_error = case when pending.attempts >= :maxAttempts then :exhausted else pending.last_error end,
                     attempts = case when pending.attempts >= :maxAttempts then pending.attempts else pending.attempts + 1 end,
-                    available_at = case when pending.attempts >= :maxAttempts then pending.available_at
+                    -- Parking an exhausted row also replaces available_at, which invalidates the lease of any worker
+                    -- still holding the last attempt; record() additionally requires status = 'pending'.
+                    available_at = case when pending.attempts >= :maxAttempts then clock_timestamp()
                         else clock_timestamp() + (:leaseMillis * interval '1 millisecond') end
                 from candidate where pending.id = candidate.id
                 returning pending.id, pending.session_id, pending.client_id, pending.attempts, pending.available_at,
@@ -231,8 +238,9 @@ class BackChannelLogout(
             .orElse(null)
 
     /**
-     * Applies [statement] to the claimed row only while this instance still holds its lease. Returns false when the
-     * lease was lost to another instance, in which case the outcome is not this instance's to record.
+     * Applies [statement] to the claimed row only while this instance still holds its lease and the row is still
+     * pending. Returns false when the lease was lost or another instance already parked the row as failed, in which
+     * case the outcome is not this instance's to record.
      */
     private fun record(
         claim: Claim,
@@ -240,7 +248,7 @@ class BackChannelLogout(
         parameters: Map<String, Any> = emptyMap(),
     ): Boolean =
         jdbc
-            .sql("$statement where id = :id and available_at = :lease")
+            .sql("$statement where id = :id and available_at = :lease and status = 'pending'")
             .params(parameters + mapOf("id" to claim.id, "lease" to claim.lease))
             .update() == 1
 
