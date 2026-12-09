@@ -1,5 +1,6 @@
 package com.github.teamjegl.auth.account
 
+import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.Logger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
@@ -14,7 +15,6 @@ import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
-import org.springframework.web.client.HttpClientErrorException
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientException
 import java.net.InetSocketAddress
@@ -34,11 +34,16 @@ class NotificationAuthenticationTest {
     private val clock = MutableClock(Instant.parse("2026-12-08T00:00:00Z"))
     private val tokenRequests = CopyOnWriteArrayList<Map<String, String>>()
     private val mailAuthorizations = CopyOnWriteArrayList<String?>()
+    private val mailBodies = CopyOnWriteArrayList<String>()
     private val issued = AtomicInteger()
 
     @Volatile private var tokenStatus = 200
 
     @Volatile private var redirectStatus = 302
+
+    @Volatile private var mailFailure: Int? = null
+
+    @Volatile private var malformedToken = false
 
     @Volatile private var tokenLifetime = 900L
 
@@ -125,7 +130,7 @@ class NotificationAuthenticationTest {
         val logs = captureLogs()
         val failure = runCatching { mail().sendTo("denied@example.test") }.exceptionOrNull()
 
-        assertThat(failure).isInstanceOf(HttpClientErrorException.Unauthorized::class.java)
+        assertThat(failure).isInstanceOfSatisfying(NotificationDeliveryException::class.java) { assertThat(it.status).isEqualTo(401) }
         assertThat(tokenRequests).hasSize(2)
         assertThat(mailAuthorizations).containsExactly("Bearer access-1", "Bearer access-2")
         assertNoSecrets(logs, failure)
@@ -146,7 +151,8 @@ class NotificationAuthenticationTest {
             }
         try {
             val mail = mail(notificationUrl = "http://127.0.0.1:${forbidden.address.port}")
-            assertThatThrownBy { mail.sendTo("forbidden@example.test") }.isInstanceOf(HttpClientErrorException.Forbidden::class.java)
+            assertThatThrownBy { mail.sendTo("forbidden@example.test") }
+                .isInstanceOfSatisfying(NotificationDeliveryException::class.java) { assertThat(it.status).isEqualTo(403) }
             assertThat(tokenRequests).hasSize(1)
             assertThat(mailAuthorizations).hasSize(1)
         } finally {
@@ -195,6 +201,72 @@ class NotificationAuthenticationTest {
     fun `token endpoint redirects are rejected`() {
         tokenStatus = 302
         assertThatThrownBy { tokens().current() }.isInstanceOf(ServiceTokenException::class.java).hasMessageContaining("302")
+    }
+
+    @Test
+    fun `notification error responses fail with the status alone`() {
+        listOf(400, 404, 409, 422, 429, 500, 502, 503).forEach { status ->
+            mailFailure = status
+            val logs = captureLogs()
+            val failure = runCatching { mail().sendTo("failure@example.test") }.exceptionOrNull()
+
+            assertThat(failure).isInstanceOfSatisfying(NotificationDeliveryException::class.java) {
+                assertThat(it.status).isEqualTo(status)
+                assertThat(it.cause).isNull()
+                assertThat(it.message).isEqualTo("Notification did not accept the verification email: status $status")
+            }
+            assertNoSecrets(logs, failure)
+        }
+        assertThat(tokenRequests).hasSize(8)
+    }
+
+    @Test
+    fun `request bodies stay out of DEBUG logs`() {
+        val logs = captureLogs()
+        val levels = DEBUG_LOGGERS.associateWith { (LoggerFactory.getLogger(it) as Logger).level }
+        try {
+            DEBUG_LOGGERS.forEach { (LoggerFactory.getLogger(it) as Logger).level = Level.DEBUG }
+            // Control: a converter-written body is logged at DEBUG, so the capture below would see a leak.
+            RestClient
+                .create()
+                .post()
+                .uri("$base/api/v1/emails")
+                .body(mapOf("canary" to DEBUG_CANARY))
+                .retrieve()
+                .toBodilessEntity()
+            mail().sendTo("debug@example.test")
+            tokenStatus = 400
+            runCatching { tokens().current() }
+            tokenStatus = 200
+            mailFailure = 500
+            runCatching { mail().sendTo("debug@example.test") }
+        } finally {
+            levels.forEach { (name, level) -> (LoggerFactory.getLogger(name) as Logger).level = level }
+        }
+
+        assertThat(logs.list.map { it.formattedMessage }).anySatisfy { assertThat(it).contains(DEBUG_CANARY) }
+        assertThat(mailBodies[1]).contains(VERIFICATION_TOKEN)
+        assertThat(tokenRequests).hasSize(3)
+        assertNoSecrets(logs, null)
+    }
+
+    @Test
+    fun `token endpoint server errors keep bodies out of exceptions`() {
+        tokenStatus = 500
+        val logs = captureLogs()
+        val failure = runCatching { tokens().current() }.exceptionOrNull()
+
+        assertThat(failure).isInstanceOf(ServiceTokenException::class.java).hasMessageContaining("500").hasNoCause()
+        assertNoSecrets(logs, failure)
+    }
+
+    @Test
+    fun `malformed token responses are rejected without quoting them`() {
+        malformedToken = true
+        val failure = runCatching { tokens().current() }.exceptionOrNull()
+
+        assertThat(failure).isInstanceOf(ServiceTokenException::class.java).hasNoCause()
+        assertThat(failure?.message).doesNotContain(ERROR_BODY_MARKER)
     }
 
     @Test
@@ -272,7 +344,7 @@ class NotificationAuthenticationTest {
         )
 
     private fun VerificationEmail.sendTo(recipient: String) =
-        send(UUID.randomUUID(), UUID.randomUUID(), recipient, "verification-token", clock.instant().plusSeconds(900))
+        send(UUID.randomUUID(), UUID.randomUUID(), recipient, VERIFICATION_TOKEN, clock.instant().plusSeconds(900))
 
     private fun token(exchange: HttpExchange) =
         exchange.use {
@@ -287,7 +359,9 @@ class NotificationAuthenticationTest {
                     }
             tokenRequests.add(form)
             val body =
-                if (tokenStatus == 200) {
+                if (malformedToken) {
+                    """{"access_token":"$ERROR_BODY_MARKER","""
+                } else if (tokenStatus == 200) {
                     val scope = grantedScope?.let { scope -> ""","scope":"$scope"""" }.orEmpty()
                     """{"access_token":"access-${issued.incrementAndGet()}","token_type":"Bearer","expires_in":$tokenLifetime$scope}"""
                 } else {
@@ -295,6 +369,7 @@ class NotificationAuthenticationTest {
                 }
             val bytes = body.toByteArray()
             it.responseHeaders.add("Content-Type", "application/json")
+            if (tokenStatus != 200) it.responseHeaders.add("X-Debug", ERROR_HEADER_MARKER)
             it.sendResponseHeaders(tokenStatus, bytes.size.toLong())
             it.responseBody.write(bytes)
         }
@@ -303,8 +378,17 @@ class NotificationAuthenticationTest {
         exchange.use {
             val authorization = it.requestHeaders.getFirst("Authorization")
             mailAuthorizations.add(authorization)
-            it.requestBody.readAllBytes()
-            it.sendResponseHeaders(if (rejectedTokens(authorization)) 401 else 202, -1)
+            mailBodies.add(it.requestBody.readAllBytes().decodeToString())
+            val failure = mailFailure
+            if (failure == null) {
+                it.sendResponseHeaders(if (rejectedTokens(authorization)) 401 else 202, -1)
+            } else {
+                val bytes = """{"error":"$ERROR_BODY_MARKER"}""".toByteArray()
+                it.responseHeaders.add("Content-Type", "application/json")
+                it.responseHeaders.add("X-Debug", ERROR_HEADER_MARKER)
+                it.sendResponseHeaders(failure, bytes.size.toLong())
+                it.responseBody.write(bytes)
+            }
         }
 
     private fun captureLogs(): ListAppender<ILoggingEvent> {
@@ -320,10 +404,13 @@ class NotificationAuthenticationTest {
         failure: Throwable?,
     ) {
         (LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger).detachAppender(logs)
-        val secrets = listOf("access-1", "access-2") + tokenRequests.map { it.getValue("client_assertion") }
+        val secrets =
+            listOf("access-1", "access-2", ERROR_BODY_MARKER, ERROR_HEADER_MARKER, VERIFICATION_TOKEN, "bff.example.test/verify") +
+                tokenRequests.map { it.getValue("client_assertion") }
         val messages =
-            logs.list.flatMap { event -> listOfNotNull(event.formattedMessage, event.throwableProxy?.message) } +
-                generateSequence(failure) { it.cause }.mapNotNull { it.message }.toList()
+            logs.list.flatMap { event ->
+                listOfNotNull(event.formattedMessage, event.throwableProxy?.message) + event.argumentArray.orEmpty().map { "$it" }
+            } + generateSequence(failure) { it.cause }.flatMap { listOfNotNull(it.message, it.toString()) }.toList()
         messages.forEach { message -> secrets.forEach { assertThat(message).doesNotContain(it) } }
     }
 
@@ -343,6 +430,10 @@ class NotificationAuthenticationTest {
 
     private companion object {
         const val ASSERTION_AUDIENCE = "https://auth.example.test/oauth2/token"
-        const val ERROR_BODY_MARKER = "token-endpoint-error-detail"
+        const val ERROR_BODY_MARKER = "synthetic-error-body-secret"
+        const val ERROR_HEADER_MARKER = "synthetic-error-header-secret"
+        const val VERIFICATION_TOKEN = "synthetic-verification-token"
+        const val DEBUG_CANARY = "converter-body-canary"
+        val DEBUG_LOGGERS = listOf(org.slf4j.Logger.ROOT_LOGGER_NAME, "org.springframework")
     }
 }

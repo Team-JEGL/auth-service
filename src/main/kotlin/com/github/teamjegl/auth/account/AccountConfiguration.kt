@@ -10,10 +10,9 @@ import org.springframework.http.client.JdkClientHttpRequestFactory
 import org.springframework.security.crypto.argon2.Argon2PasswordEncoder
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings
-import org.springframework.web.client.HttpClientErrorException
 import org.springframework.web.client.RestClient
-import org.springframework.web.client.RestClientException
 import org.springframework.web.util.UriComponentsBuilder
+import tools.jackson.databind.json.JsonMapper
 import java.net.URI
 import java.net.http.HttpClient
 import java.time.Clock
@@ -50,11 +49,6 @@ class Argon2Policy(
         const val MINIMUM_ITERATIONS = 2
     }
 }
-
-/** Notification answered without accepting the mail. Carries only the status, never headers or bodies. */
-class NotificationDeliveryException(
-    status: Int,
-) : RestClientException("Notification did not accept the verification email: status $status")
 
 @Configuration(proxyBeanMethods = false)
 class AccountConfiguration {
@@ -118,13 +112,16 @@ class AccountConfiguration {
                     .queryParam("token", token)
                     .build()
                     .toUriString()
+            // Serialized here so the body, which carries the verification link, never passes the converters' DEBUG logging.
             val body =
-                mapOf(
-                    "userId" to accountId.toString(),
-                    "recipient" to recipient,
-                    "template" to "EMAIL_VERIFICATION",
-                    "locale" to "ko-KR",
-                    "params" to mapOf("actionUrl" to actionUrl, "expiresAt" to expiresAt.toString()),
+                MAPPER.writeValueAsBytes(
+                    mapOf(
+                        "userId" to accountId.toString(),
+                        "recipient" to recipient,
+                        "template" to "EMAIL_VERIFICATION",
+                        "locale" to "ko-KR",
+                        "params" to mapOf("actionUrl" to actionUrl, "expiresAt" to expiresAt.toString()),
+                    ),
                 )
             val send = { access: String ->
                 client
@@ -133,18 +130,19 @@ class AccountConfiguration {
                     .headers { it.setBearerAuth(access) }
                     .header("Idempotency-Key", id.toString())
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(body)
-                    .retrieve()
-                    // retrieve() only treats 4xx and 5xx as errors; a redirect or other non-2xx reply means the
-                    // mail was not accepted, so it must fail and keep the outbox entry for a retry.
-                    .onStatus({ !it.is2xxSuccessful && !it.isError }) { _, response ->
-                        throw NotificationDeliveryException(response.statusCode.value())
-                    }.toBodilessEntity()
+                    .opaqueBody(body)
+                    // Only a 2xx means the mail was accepted. Anything else, including redirects, fails with the status
+                    // alone so the outbox keeps the entry; response bodies and headers are never read or retained.
+                    .exchange { _, response ->
+                        val status = response.statusCode
+                        if (!status.is2xxSuccessful) throw NotificationDeliveryException(status.value())
+                    }
             }
             val access = tokens.current()
             try {
                 send(access)
-            } catch (_: HttpClientErrorException.Unauthorized) {
+            } catch (failure: NotificationDeliveryException) {
+                if (!failure.unauthorized) throw failure
                 // The token may have been revoked or rotated keys; reissue once, then leave retries to the outbox.
                 tokens.reject(access)
                 send(tokens.current())
@@ -161,5 +159,6 @@ class AccountConfiguration {
 
     private companion object {
         const val NOTIFICATION_SCOPE = "notification.email:send"
+        val MAPPER: JsonMapper = JsonMapper.shared()
     }
 }

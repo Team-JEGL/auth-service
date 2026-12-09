@@ -8,11 +8,12 @@ import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
 import org.springframework.boot.context.properties.ConfigurationProperties
-import org.springframework.core.ParameterizedTypeReference
 import org.springframework.http.MediaType
-import org.springframework.util.LinkedMultiValueMap
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientException
+import tools.jackson.core.JacksonException
+import tools.jackson.core.type.TypeReference
+import tools.jackson.databind.json.JsonMapper
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
@@ -96,25 +97,43 @@ class ServiceAccessTokens(
     }
 
     private fun issue(now: Instant): Cached {
-        val form = LinkedMultiValueMap<String, String>()
-        form.add("grant_type", "client_credentials")
-        form.add("scope", scope)
-        form.add("client_id", clientId)
-        form.add("client_assertion_type", ASSERTION_TYPE)
-        form.add("client_assertion", assertion(now))
+        // Pre-encoded so the client assertion never passes the converters' DEBUG body logging.
+        val form =
+            formBody(
+                mapOf(
+                    "grant_type" to "client_credentials",
+                    "scope" to scope,
+                    "client_id" to clientId,
+                    "client_assertion_type" to ASSERTION_TYPE,
+                    "client_assertion" to assertion(now),
+                ),
+            )
         val response =
             http
                 .post()
                 .uri(tokenUri)
                 .contentType(MediaType.APPLICATION_FORM_URLENCODED)
                 .accept(MediaType.APPLICATION_JSON)
-                .body(form)
-                .retrieve()
-                .onStatus({ !it.is2xxSuccessful }) { _, result ->
-                    throw ServiceTokenException("Token endpoint rejected the $clientId request with status ${result.statusCode.value()}")
-                }.body(object : ParameterizedTypeReference<Map<String, Any?>>() {})
+                .opaqueBody(form)
+                .exchange { _, result ->
+                    val status = result.statusCode
+                    // Error bodies and headers are never read, so they cannot reach exception messages or causes.
+                    if (!status.is2xxSuccessful) {
+                        throw ServiceTokenException("Token endpoint rejected the $clientId request with status ${status.value()}")
+                    }
+                    read(result.body.readNBytes(MAXIMUM_RESPONSE_BYTES))
+                }
         return response?.let { parse(it, now) } ?: throw unusable()
     }
+
+    // Parse failures are reported without a cause: parser messages can quote the response, which holds the token.
+    @Suppress("SwallowedException")
+    private fun read(body: ByteArray): Map<String, Any?>? =
+        try {
+            MAPPER.readValue(body, RESPONSE_TYPE)
+        } catch (_: JacksonException) {
+            null
+        }
 
     private fun parse(
         response: Map<String, Any?>,
@@ -160,5 +179,8 @@ class ServiceAccessTokens(
     private companion object {
         const val ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
         val ASSERTION_LIFETIME: Duration = Duration.ofMinutes(1)
+        const val MAXIMUM_RESPONSE_BYTES = 64 * 1024
+        val MAPPER: JsonMapper = JsonMapper.shared()
+        val RESPONSE_TYPE = object : TypeReference<Map<String, Any?>>() {}
     }
 }
