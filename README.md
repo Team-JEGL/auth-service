@@ -12,7 +12,7 @@ Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka�
     - 조건을 갖추지 못한 사용자의 요청은 거부하지 않고 해당 scope만 뺍니다(RFC 6749 §3.3). 토큰 응답의 `scope`로 실제 부여 범위를 확인합니다. 관리자 scope만 요청해 남는 resource scope가 없으면 토큰 요청이 `invalid_scope`입니다.
     - 인가 코드 저장 시점에 grant에서 빼고, 토큰 발급 시점에 다시 확인합니다. 코드 발급 뒤 역할이 회수되면 코드 교환은 `invalid_scope`입니다. client credentials로는 받을 수 없습니다(`invalid_scope`).
     - Refresh는 RFC 6749 §6을 따릅니다. 요청 `scope`는 원래 grant의 부분집합이어야 하며, 아니면 `invalid_scope`입니다. 교체 Refresh Token의 scope는 기존 Refresh Token과 같습니다. 관리자 scope는 refresh마다 `ROLE_ADMIN`, MFA, 현재 `account.administrator`를 한 번 판정해 발급할 Access Token에서만 뺍니다. 역할이 복원되면 다음 refresh부터 다시 발급합니다. 관리자 scope만 요청했는데 빼고 나서 남는 scope가 없으면 `invalid_scope`이며, Refresh Token은 그대로 유효합니다.
-    - 매 refresh에서 다시 확인하므로 역할 회수는 최대 Access Token 수명(15분) 안에 반영됩니다. 이미 발급된 Access JWT는 만료까지 유효합니다. refresh로 받은 토큰의 `roles` claim은 로그인 시점 값을 유지합니다(후속 작업).
+    - 매 refresh에서 다시 확인하므로 관리자 역할 회수는 관리자 scope에 한해 최대 Access Token 수명(15분) 안에 반영됩니다. 이미 발급된 Access JWT는 만료까지 유효합니다. 관리자 scope가 아닌 권한은 이 재확인 대상이 아닙니다. refresh로 받은 JWT의 `roles` claim은 로그인 시점 값을 유지하므로, 역할이 회수된 뒤에도 `ADMIN`이 남습니다(후속 작업). 관리자 권한 판단에는 `roles`가 아니라 관리자 scope를 사용합니다.
   - E1 계약의 `social.group:*`, `social.membership:read`와 `challenge:manage`·`badge:manage`는 결정 전까지 발급하지 않으며, 설정에 넣으면 기동하지 않습니다.
 - `auth.account.minimum-password-length`, `maximum-failures`, `lock-duration`, `verification-lifetime`, `notification-url`, `verification-page`, `notification-timeout`을 지정합니다. 비밀번호와 잠금 정책 수치는 환경에서 정합니다.
 - 가입·이메일 인증 API는 BFF의 서비스 Access Token을 요구합니다. `notification-url`은 이 단계에서 `POST /api/v1/emails` 모의 서버로 설정합니다.

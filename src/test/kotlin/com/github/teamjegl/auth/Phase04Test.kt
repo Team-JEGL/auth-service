@@ -35,6 +35,7 @@ import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.mock.web.MockHttpSession
 import org.springframework.security.core.Authentication
 import org.springframework.security.core.authority.FactorGrantedAuthority
+import org.springframework.security.core.context.SecurityContext
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
@@ -44,6 +45,7 @@ import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity
+import org.springframework.security.web.context.HttpSessionSecurityContextRepository
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
@@ -1031,9 +1033,46 @@ class Phase04Test {
     }
 
     @Test
+    fun `an inactive refresh token is invalid_grant before the requested scope is checked`() {
+        // SAS rejects an expired or invalidated refresh token before it compares the requested scope.
+        val expired = newSession().second.get("refresh_token").asText()
+        jdbc
+            .sql(
+                """
+                update oauth2_authorization
+                set refresh_token_issued_at = current_timestamp - interval '2 seconds',
+                    refresh_token_expires_at = current_timestamp - interval '1 second'
+                where id = :id
+                """.trimIndent(),
+            ).param("id", requireNotNull(authorizations.findByToken(expired, OAuth2TokenType.REFRESH_TOKEN)).id)
+            .update()
+
+        val invalidated = newSession().second.get("refresh_token").asText()
+        val authorization = requireNotNull(authorizations.findByToken(invalidated, OAuth2TokenType.REFRESH_TOKEN))
+        authorizations.save(OAuth2Authorization.from(authorization).invalidate(requireNotNull(authorization.refreshToken).token).build())
+
+        for (token in listOf(expired, invalidated)) {
+            for (scope in listOf("content.catalog:read", ADMIN_SCOPES)) {
+                val response = refresh(token, scope)
+                assertThat(response.first).isEqualTo(400)
+                assertThat(json.readTree(response.second).get("error").asText()).isEqualTo("invalid_grant")
+            }
+        }
+    }
+
+    @Test
     fun `an administrator cannot authorize administrator scopes before completing MFA`() {
         val email = createAdministrator()
-        val (_, pending) = login(email)
+        val (passwordAccepted, pending) = login(email)
+        // The password step must have parked the browser at the MFA challenge, unauthenticated.
+        assertThat(passwordAccepted).isTrue()
+        assertThat(
+            (pending.getAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY) as? SecurityContext)
+                ?.authentication,
+        ).isNull()
+        val challenge = mvc.perform(get("/login/mfa").session(pending)).andReturn().response
+        assertThat(challenge.status).isEqualTo(200)
+        assertThat(challenge.contentAsString).contains("""name="action" value="verify"""")
         val beforeMfa = authorize(pending, "openid user.profile:read $ADMIN_SCOPES")
         assertThat(beforeMfa.status).isEqualTo(302)
         assertThat(URI.create(requireNotNull(beforeMfa.redirectedUrl)).path).isEqualTo("/login")
