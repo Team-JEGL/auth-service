@@ -844,13 +844,16 @@ class Phase04Test {
         assertThat(authorizations.findById(authorization.id)).isNull()
     }
 
-    private fun userAuthorization(principal: Authentication): OAuth2Authorization =
+    private fun userAuthorization(
+        principal: Authentication,
+        scopes: Set<String> = setOf("openid", "user.profile:read"),
+    ): OAuth2Authorization =
         OAuth2Authorization
             .withRegisteredClient(requireNotNull(clients.findByClientId("web-bff")))
             .id(UUID.randomUUID().toString())
             .principalName(principal.name)
             .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
-            .authorizedScopes(setOf("openid", "user.profile:read"))
+            .authorizedScopes(scopes)
             .attribute(Principal::class.java.name, principal)
             .build()
 
@@ -899,9 +902,9 @@ class Phase04Test {
     }
 
     @Test
-    fun `held social and content scopes are not issued to the BFF`() {
+    fun `held social and administrator scopes are not issued to the BFF`() {
         val (session) = newSession()
-        for (scope in listOf("social.group:read", "social.group:write", "content.category:manage", "content.review:manage")) {
+        for (scope in listOf("social.group:read", "social.group:write", "challenge:manage", "badge:manage")) {
             val response = authorize(session, "openid $scope")
             val error =
                 UriComponentsBuilder
@@ -912,6 +915,119 @@ class Phase04Test {
             assertThat(error).isEqualTo("invalid_scope")
         }
     }
+
+    @Test
+    fun `regular users do not receive administrator scopes`() {
+        val (session) = newSession()
+        val response = exchangeCode(issueCode(session, "openid user.profile:read $ADMIN_SCOPES"))
+        assertThat(response.get("scope").asText()).isEqualTo("openid user.profile:read")
+        val claims = signedClaims(response.get("access_token").asText())
+        assertThat(claims.audience).containsExactly("user-service")
+        assertThat(claims.getStringClaim("scope")).isEqualTo("openid user.profile:read")
+        assertThat(claims.getStringListClaim("roles")).containsExactly("USER")
+
+        val refreshed = json.readTree(refresh(response.get("refresh_token").asText()).second)
+        assertThat(refreshed.get("scope").asText()).isEqualTo("openid user.profile:read")
+        assertThat(signedClaims(refreshed.get("access_token").asText()).audience).containsExactly("user-service")
+
+        val adminOnly = exchangeCodeResponse(issueCode(session, ADMIN_SCOPES))
+        assertThat(adminOnly.first).isEqualTo(400)
+        assertThat(json.readTree(adminOnly.second).get("error").asText()).isEqualTo("invalid_scope")
+    }
+
+    @Test
+    fun `administrators without MFA in this authentication do not receive administrator scopes`() {
+        val email = createSessionAccount()
+        val session = login(email).also { assertThat(it.first).isTrue() }.second
+        jdbc.sql("update account set administrator = true where email = :email").param("email", email).update()
+        // The password-only OP session of a now-ADMIN account cannot authorize at all; it must log in with MFA.
+        val promoted = authorize(session, "openid user.profile:read $ADMIN_SCOPES")
+        assertThat(URI.create(requireNotNull(promoted.redirectedUrl)).path).isEqualTo("/login")
+
+        val account = accountId(email)
+        val passwordOnlyAdmin = LoginDetails.open(jdbc, account, Instant.now(), administrator = true)
+        @Suppress("UNCHECKED_CAST")
+        (passwordOnlyAdmin.details as MutableMap<String, String>).remove("mfa")
+        assertThat(passwordOnlyAdmin.authorities.map { it.authority }).contains("ROLE_ADMIN")
+        val authorization = userAuthorization(passwordOnlyAdmin, setOf("openid", "user.profile:read") + ADMIN_SCOPE_SET)
+        authorizations.save(authorization)
+        assertThat(requireNotNull(authorizations.findById(authorization.id)).authorizedScopes)
+            .containsExactlyInAnyOrder("openid", "user.profile:read")
+        authorizations.remove(authorization)
+    }
+
+    @Test
+    fun `MFA administrators receive administrator scopes for content-service`() {
+        val session = administratorSession()
+        val response = exchangeCode(issueCode(session, "openid user.profile:read $ADMIN_SCOPES"))
+        assertThat(response.get("scope").asText().split(' '))
+            .containsExactlyInAnyOrder("openid", "user.profile:read", "content.review:manage", "content.category:manage")
+        val claims = signedClaims(response.get("access_token").asText())
+        assertThat(claims.audience).containsExactly("content-service", "user-service")
+        assertThat(claims.getStringClaim("scope"))
+            .isEqualTo("content.category:manage content.review:manage openid user.profile:read")
+        assertThat(claims.getStringListClaim("roles")).contains("ADMIN")
+        assertThat(claims.getStringListClaim("amr")).containsExactly("pwd", "otp", "mfa")
+
+        val review = signedClaims(exchangeCode(issueCode(session, "content.review:manage")).get("access_token").asText())
+        assertThat(review.audience).containsExactly("content-service")
+        assertThat(review.getStringClaim("scope")).isEqualTo("content.review:manage")
+
+        val refreshed = json.readTree(refresh(response.get("refresh_token").asText()).second)
+        assertThat(signedClaims(refreshed.get("access_token").asText()).getStringClaim("scope"))
+            .isEqualTo("content.category:manage content.review:manage openid user.profile:read")
+    }
+
+    @Test
+    fun `refresh drops administrator scopes once the role is revoked`() {
+        val email = createAdministrator()
+        val session = administratorSession(email)
+        val response = exchangeCode(issueCode(session, "openid user.profile:read $ADMIN_SCOPES"))
+        jdbc.sql("update account set administrator = false where email = :email").param("email", email).update()
+
+        val rotated = refresh(response.get("refresh_token").asText())
+        assertThat(rotated.first).isEqualTo(200)
+        val refreshed = json.readTree(rotated.second)
+        assertThat(refreshed.get("scope").asText()).isEqualTo("openid user.profile:read")
+        val claims = signedClaims(refreshed.get("access_token").asText())
+        assertThat(claims.audience).containsExactly("user-service")
+        assertThat(claims.getStringClaim("scope")).isEqualTo("openid user.profile:read")
+
+        jdbc.sql("update account set administrator = true where email = :email").param("email", email).update()
+        val again = json.readTree(refresh(refreshed.get("refresh_token").asText()).second)
+        assertThat(again.get("scope").asText()).isEqualTo("openid user.profile:read")
+
+        val code = issueCode(session, ADMIN_SCOPES)
+        jdbc.sql("update account set administrator = false where email = :email").param("email", email).update()
+        val exchange = exchangeCodeResponse(code)
+        assertThat(exchange.first).isEqualTo(400)
+        assertThat(json.readTree(exchange.second).get("error").asText()).isEqualTo("invalid_scope")
+    }
+
+    @Test
+    fun `client credentials cannot obtain administrator scopes`() {
+        for (scope in ADMIN_SCOPE_SET) {
+            val bff = tokenRequest("client_credentials", mapOf("scope" to scope))
+            assertThat(bff.first).isEqualTo(400)
+            assertThat(json.readTree(bff.second).get("error").asText()).isEqualTo("invalid_scope")
+            val service = tokenRequest("client_credentials", mapOf("scope" to scope), "svc-auth-service", serviceClientKey)
+            assertThat(service.first).isEqualTo(400)
+            assertThat(json.readTree(service.second).get("error").asText()).isEqualTo("invalid_scope")
+        }
+    }
+
+    private fun administratorSession(email: String = createAdministrator()): MockHttpSession {
+        val session = login(email).second
+        assertThat(mfa(session, "verify", totp(enrollmentSeed(session), Instant.now().epochSecond / 30)).status).isEqualTo(200)
+        return session
+    }
+
+    private fun accountId(email: String): UUID =
+        jdbc
+            .sql("select id from account where email = :email")
+            .param("email", email)
+            .query(UUID::class.java)
+            .single()
 
     @Test
     fun `registration requires the BFF service token`() {
@@ -1111,6 +1227,8 @@ class Phase04Test {
         private const val FOUND = 302
         private const val OUTBOX_POLL_MILLIS = 50L
         private const val HEADER_SECRET = "synthetic-unexpected-header-secret"
+        private const val ADMIN_SCOPES = "content.review:manage content.category:manage"
+        private val ADMIN_SCOPE_SET = ADMIN_SCOPES.split(' ').toSet()
         private val verifier = "K".repeat(43)
         private val signingKey =
             RSAKeyGenerator(
@@ -1212,7 +1330,8 @@ class Phase04Test {
                 "auth.oauth.clients[0].back-channel-logout-uri" to "https://127.0.0.1:1/backchannel-logout",
                 "auth.oauth.clients[0].user-scopes" to
                     "openid,auth.account:read,auth.session:manage,user.profile:read," +
-                    "social.relationship:read,social.relationship:write,content.catalog:read,content.catalog:write",
+                    "social.relationship:read,social.relationship:write,content.catalog:read,content.catalog:write," +
+                    "content.review:manage,content.category:manage",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.oauth.clients[1].id" to "svc-auth-service",
                 "auth.oauth.clients[1].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",

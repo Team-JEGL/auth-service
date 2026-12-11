@@ -38,6 +38,23 @@ class ResourceScopeCatalogTest {
         }
     }
 
+    @Test
+    fun `the BFF can be registered for the administrator content scopes as delegated scopes`() {
+        val registered = register(bff(userScopes = setOf("openid", "user.profile:read") + ADMIN)).findByClientId("web-bff")
+        assertThat(requireNotNull(registered).scopes).containsAll(ADMIN)
+    }
+
+    @Test
+    fun `administrator scopes cannot be registered as service scopes or for clients without a user flow`() {
+        for (scope in ADMIN) {
+            assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-auth-service", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-auth-service", setOf("notification.email:send")).copy(userScopes = setOf(scope)))
+            }
+        }
+    }
+
     private fun register(vararg clients: OAuthPolicy.Client) =
         OAuthConfiguration(OAuthPolicy(URI.create("https://auth.example.test"), Path.of("unused.jwk"), clients.toList()))
             .registeredClients()
@@ -67,14 +84,10 @@ class ResourceScopeCatalogTest {
         val DELEGATED =
             setOf("social.relationship:read", "social.relationship:write", "content.catalog:read", "content.catalog:write")
 
+        /** E1 `kind: admin` scopes, issued only to ADMIN users who completed MFA (D-B16). */
+        val ADMIN = setOf("content.review:manage", "content.category:manage")
+
         /** Defined in the E1 contract but awaiting a decision; see the pull request's "결정 필요" section. */
-        val HELD =
-            setOf(
-                "social.group:read",
-                "social.group:write",
-                "social.membership:read",
-                "content.category:manage",
-                "content.review:manage",
-            )
+        val HELD = setOf("social.group:read", "social.group:write", "social.membership:read", "challenge:manage", "badge:manage")
     }
 }

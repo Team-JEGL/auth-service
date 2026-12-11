@@ -33,6 +33,7 @@ class AuthorizationPersistence {
         clients: RegisteredClientRepository,
         jdbc: JdbcClient,
         transaction: TransactionTemplate,
+        administratorScopes: AdministratorScopes,
     ): OAuth2AuthorizationService {
         val delegate = JdbcOAuth2AuthorizationService(operations, clients)
         return object : OAuth2AuthorizationService by delegate {
@@ -51,6 +52,19 @@ class AuthorizationPersistence {
                     .optional()
                     .orElse(true)
 
+            /**
+             * Code issuance stores the scopes the token endpoint will grant, so administrator scopes the user may not
+             * hold are dropped here (this also covers pushed authorization requests). Later saves of the same family
+             * drop them for good once the role is revoked.
+             */
+            private fun withoutIneligibleAdministratorScopes(authorization: OAuth2Authorization): OAuth2Authorization {
+                if (authorization.authorizationGrantType != AuthorizationGrantType.AUTHORIZATION_CODE) return authorization
+                val principal = authorization.getAttribute<Authentication>(Principal::class.java.name)
+                val scopes = administratorScopes.narrow(authorization.authorizedScopes, principal)
+                if (scopes == authorization.authorizedScopes) return authorization
+                return OAuth2Authorization.from(authorization).authorizedScopes(scopes).build()
+            }
+
             private fun lockActiveAuthorization(id: String) {
                 jdbc
                     .sql("select id from oauth2_authorization where id = :id and not session_revoked for update")
@@ -60,8 +74,9 @@ class AuthorizationPersistence {
                     .orElseThrow { OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT) }
             }
 
-            override fun save(authorization: OAuth2Authorization) {
+            override fun save(requested: OAuth2Authorization) {
                 transaction.executeWithoutResult {
+                    val authorization = withoutIneligibleAdministratorScopes(requested)
                     val opLoginId =
                         if (authorization.authorizationGrantType == AuthorizationGrantType.AUTHORIZATION_CODE &&
                             authorization.accessToken == null
@@ -126,7 +141,8 @@ class AuthorizationPersistence {
         transaction: TransactionTemplate,
         authorizations: OAuth2AuthorizationService,
         revocations: SessionRevocations,
-    ) = RefreshRotation(jdbc, transaction, authorizations, revocations)
+        administratorScopes: AdministratorScopes,
+    ) = RefreshRotation(jdbc, transaction, authorizations, revocations, administratorScopes)
 }
 
 class RefreshRotation(
@@ -134,6 +150,7 @@ class RefreshRotation(
     private val transaction: TransactionTemplate,
     private val authorizations: OAuth2AuthorizationService,
     private val revocations: SessionRevocations,
+    private val administratorScopes: AdministratorScopes,
 ) {
     fun wrap(delegate: AuthenticationProvider): AuthenticationProvider =
         object : AuthenticationProvider by delegate {
@@ -198,7 +215,25 @@ class RefreshRotation(
             return null
         }
 
-        return delegate.authenticate(grant)
+        return delegate.authenticate(withEligibleScopes(grant, current))
+    }
+
+    /** Re-checks D-B16 on refresh: a revoked ADMIN role drops the administrator scopes from the new tokens. */
+    private fun withEligibleScopes(
+        grant: OAuth2RefreshTokenAuthenticationToken,
+        current: OAuth2Authorization,
+    ): OAuth2RefreshTokenAuthenticationToken {
+        val requested = grant.scopes.ifEmpty { current.authorizedScopes }
+        val scopes = administratorScopes.narrow(requested, current.getAttribute<Authentication>(Principal::class.java.name))
+        if (scopes == requested) return grant
+        // An empty scope parameter means "all authorized scopes" to the delegate, so never pass one through.
+        if (scopes.isEmpty()) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
+        return OAuth2RefreshTokenAuthenticationToken(
+            grant.refreshToken,
+            grant.principal as Authentication,
+            scopes,
+            grant.additionalParameters,
+        )
     }
 
     private fun lockFamily(
