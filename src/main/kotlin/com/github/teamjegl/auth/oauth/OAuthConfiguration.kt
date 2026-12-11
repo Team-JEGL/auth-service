@@ -316,11 +316,10 @@ class OAuthConfiguration(
         val service = context.authorizationGrantType == AuthorizationGrantType.CLIENT_CREDENTIALS
         val scopes = context.authorizedScopes
         val mapping = if (service) serviceScopes[client].orEmpty() else delegatedAudiences
-        // Code issuance and refresh already narrow the grant (D-B16); this re-check fails closed if the role was
-        // revoked after the code was issued or a grant reached the token endpoint without narrowing.
+        // D-B16: code issuance and refresh already narrow the scopes; this re-check fails closed if the role was
+        // revoked after the code was issued. A refresh carries its single decision, so the role is not read twice.
         val ineligibleAdministrator =
-            !service &&
-                administratorScopes.narrow(scopes, context.getPrincipal<org.springframework.security.core.Authentication>()) != scopes
+            !service && scopes.any(AdministratorScopes.audiences::containsKey) && !administratorPermitted(context, administratorScopes)
         val unregistered = scopes.any { it !in mapping && (service || it !in oidcScopes) }
         if (ineligibleAdministrator || unregistered) {
             throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
@@ -351,6 +350,15 @@ class OAuthConfiguration(
             claims.subject(client)
         }
     }
+
+    private fun administratorPermitted(
+        context: JwtEncodingContext,
+        administratorScopes: AdministratorScopes,
+    ): Boolean =
+        when (val grant = context.getAuthorizationGrant<org.springframework.security.core.Authentication>()) {
+            is AdministratorCheckedRefresh -> grant.administratorPermitted
+            else -> administratorScopes.permits(context.getPrincipal())
+        }
 
     companion object {
         private val oidcScopes = setOf("openid", "profile", "email", "offline_access")

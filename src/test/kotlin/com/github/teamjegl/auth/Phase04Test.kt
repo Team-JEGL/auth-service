@@ -979,11 +979,11 @@ class Phase04Test {
     }
 
     @Test
-    fun `refresh drops administrator scopes once the role is revoked`() {
+    fun `refresh re-checks the role for each access token and keeps the refresh token scope`() {
         val email = createAdministrator()
         val session = administratorSession(email)
         val response = exchangeCode(issueCode(session, "openid user.profile:read $ADMIN_SCOPES"))
-        jdbc.sql("update account set administrator = false where email = :email").param("email", email).update()
+        setAdministrator(email, false)
 
         val rotated = refresh(response.get("refresh_token").asText())
         assertThat(rotated.first).isEqualTo(200)
@@ -992,16 +992,69 @@ class Phase04Test {
         val claims = signedClaims(refreshed.get("access_token").asText())
         assertThat(claims.audience).containsExactly("user-service")
         assertThat(claims.getStringClaim("scope")).isEqualTo("openid user.profile:read")
+        // RFC 6749 §6: the replacement refresh token keeps the scope of the one it replaces.
+        val replacement = refreshed.get("refresh_token").asText()
+        assertThat(requireNotNull(authorizations.findByToken(replacement, OAuth2TokenType.REFRESH_TOKEN)).authorizedScopes)
+            .containsExactlyInAnyOrder("openid", "user.profile:read", "content.review:manage", "content.category:manage")
+        val adminOnly = refresh(replacement, ADMIN_SCOPES)
+        assertThat(adminOnly.first).isEqualTo(400)
+        assertThat(json.readTree(adminOnly.second).get("error").asText()).isEqualTo("invalid_scope")
 
-        jdbc.sql("update account set administrator = true where email = :email").param("email", email).update()
-        val again = json.readTree(refresh(refreshed.get("refresh_token").asText()).second)
-        assertThat(again.get("scope").asText()).isEqualTo("openid user.profile:read")
+        setAdministrator(email, true)
+        val restored = json.readTree(refresh(replacement).second)
+        assertThat(restored.get("scope").asText().split(' '))
+            .containsExactlyInAnyOrder("openid", "user.profile:read", "content.review:manage", "content.category:manage")
+        val restoredClaims = signedClaims(restored.get("access_token").asText())
+        assertThat(restoredClaims.audience).containsExactly("content-service", "user-service")
+
+        val narrower = json.readTree(refresh(restored.get("refresh_token").asText(), "content.review:manage").second)
+        assertThat(signedClaims(narrower.get("access_token").asText()).getStringClaim("scope")).isEqualTo("content.review:manage")
+        val widened = refresh(narrower.get("refresh_token").asText(), "content.review:manage content.catalog:read")
+        assertThat(widened.first).isEqualTo(400)
+        assertThat(json.readTree(widened.second).get("error").asText()).isEqualTo("invalid_scope")
 
         val code = issueCode(session, ADMIN_SCOPES)
-        jdbc.sql("update account set administrator = false where email = :email").param("email", email).update()
+        setAdministrator(email, false)
         val exchange = exchangeCodeResponse(code)
         assertThat(exchange.first).isEqualTo(400)
         assertThat(json.readTree(exchange.second).get("error").asText()).isEqualTo("invalid_scope")
+    }
+
+    @Test
+    fun `regular users cannot obtain administrator scopes by refresh`() {
+        val (_, tokens) = newSession()
+        for (scope in listOf(ADMIN_SCOPES, "openid content.review:manage")) {
+            val response = refresh(tokens.get("refresh_token").asText(), scope)
+            assertThat(response.first).isEqualTo(400)
+            assertThat(json.readTree(response.second).get("error").asText()).isEqualTo("invalid_scope")
+        }
+    }
+
+    @Test
+    fun `an administrator cannot authorize administrator scopes before completing MFA`() {
+        val email = createAdministrator()
+        val (_, pending) = login(email)
+        val beforeMfa = authorize(pending, "openid user.profile:read $ADMIN_SCOPES")
+        assertThat(beforeMfa.status).isEqualTo(302)
+        assertThat(URI.create(requireNotNull(beforeMfa.redirectedUrl)).path).isEqualTo("/login")
+        assertThat(beforeMfa.redirectedUrl).doesNotContain("code=")
+
+        val session = login(email).second
+        assertThat(mfa(session, "verify", totp(enrollmentSeed(session), Instant.now().epochSecond / 30)).status).isEqualTo(200)
+        val claims = signedClaims(exchangeCode(issueCode(session, ADMIN_SCOPES)).get("access_token").asText())
+        assertThat(claims.audience).containsExactly("content-service")
+        assertThat(claims.getStringListClaim("amr")).contains("mfa")
+    }
+
+    private fun setAdministrator(
+        email: String,
+        administrator: Boolean,
+    ) {
+        jdbc
+            .sql("update account set administrator = :administrator where email = :email")
+            .param("administrator", administrator)
+            .param("email", email)
+            .update()
     }
 
     @Test
@@ -1127,7 +1180,10 @@ class Phase04Test {
         assertThat(body.has("refresh_token")).isFalse()
     }
 
-    private fun refresh(token: String) = tokenRequest("refresh_token", mapOf("refresh_token" to token))
+    private fun refresh(
+        token: String,
+        scope: String? = null,
+    ) = tokenRequest("refresh_token", mapOf("refresh_token" to token) + listOfNotNull(scope?.let { "scope" to it }))
 
     private fun tokenRequest(
         grant: String,

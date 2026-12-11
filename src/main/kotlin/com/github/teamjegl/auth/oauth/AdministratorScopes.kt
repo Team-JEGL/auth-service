@@ -3,6 +3,7 @@ package com.github.teamjegl.auth.oauth
 import com.github.teamjegl.auth.account.LoginDetails
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.security.core.Authentication
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationToken
 import org.springframework.stereotype.Component
 import java.util.UUID
 
@@ -22,7 +23,7 @@ class AdministratorScopes(
             LoginDetails.completedMfa(principal.details) &&
             currentAdministrator(principal.name)
 
-    /** [scopes] without the administrator scopes [principal] may not hold. */
+    /** [scopes] without the administrator scopes [principal] may not hold. Used where the grant itself is narrowed. */
     fun narrow(
         scopes: Set<String>,
         principal: Authentication?,
@@ -49,3 +50,18 @@ class AdministratorScopes(
             )
     }
 }
+
+/**
+ * A refresh grant whose access token scopes were narrowed by one D-B16 decision ([administratorPermitted]), so the
+ * token customizer reuses it instead of querying the role a second time.
+ */
+class AdministratorCheckedRefresh(
+    grant: OAuth2RefreshTokenAuthenticationToken,
+    scopes: Set<String>,
+    val administratorPermitted: Boolean,
+) : OAuth2RefreshTokenAuthenticationToken(
+        grant.refreshToken,
+        grant.principal as Authentication,
+        scopes,
+        grant.additionalParameters,
+    )

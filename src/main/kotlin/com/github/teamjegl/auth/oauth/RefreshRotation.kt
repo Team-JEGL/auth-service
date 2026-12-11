@@ -53,12 +53,20 @@ class AuthorizationPersistence {
                     .orElse(true)
 
             /**
-             * Code issuance stores the scopes the token endpoint will grant, so administrator scopes the user may not
-             * hold are dropped here (this also covers pushed authorization requests). Later saves of the same family
-             * drop them for good once the role is revoked.
+             * Code issuance (a code grant saved before any access token) stores the scopes the token endpoint will
+             * grant, so administrator scopes the user may not hold are dropped from the grant here. Later saves keep
+             * the grant as is: refresh only narrows the access token it issues (see [RefreshRotation]).
+             *
+             * Pushed authorization requests are disabled (pushedAuthorizationRequestEndpoint is not configured).
+             * Enabling them needs this hook to tell the pushed request record (saved without a user principal, which
+             * the OP login check below rejects) from code issuance, plus a test of the request_uri path.
              */
             private fun withoutIneligibleAdministratorScopes(authorization: OAuth2Authorization): OAuth2Authorization {
-                if (authorization.authorizationGrantType != AuthorizationGrantType.AUTHORIZATION_CODE) return authorization
+                if (authorization.authorizationGrantType != AuthorizationGrantType.AUTHORIZATION_CODE ||
+                    authorization.accessToken != null
+                ) {
+                    return authorization
+                }
                 val principal = authorization.getAttribute<Authentication>(Principal::class.java.name)
                 val scopes = administratorScopes.narrow(authorization.authorizedScopes, principal)
                 if (scopes == authorization.authorizedScopes) return authorization
@@ -218,22 +226,27 @@ class RefreshRotation(
         return delegate.authenticate(withEligibleScopes(grant, current))
     }
 
-    /** Re-checks D-B16 on refresh: a revoked ADMIN role drops the administrator scopes from the new tokens. */
+    /**
+     * Re-checks D-B16 on every refresh (RFC 6749 §6). The request must stay within the original grant, checked
+     * before anything is narrowed, so a scope that was never granted is `invalid_scope`. Administrator scopes the
+     * user may not hold now are then left out of the access token only: the delegate keeps the authorization's
+     * scopes, so the replacement refresh token has the same scope and a restored role applies on the next refresh.
+     * The single eligibility decision travels with the grant to the token customizer.
+     */
     private fun withEligibleScopes(
         grant: OAuth2RefreshTokenAuthenticationToken,
         current: OAuth2Authorization,
-    ): OAuth2RefreshTokenAuthenticationToken {
-        val requested = grant.scopes.ifEmpty { current.authorizedScopes }
-        val scopes = administratorScopes.narrow(requested, current.getAttribute<Authentication>(Principal::class.java.name))
-        if (scopes == requested) return grant
+    ): AdministratorCheckedRefresh {
+        val granted = current.authorizedScopes
+        if (!granted.containsAll(grant.scopes)) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
+        val requested = grant.scopes.ifEmpty { granted }
+        val permitted =
+            requested.none(AdministratorScopes.audiences::containsKey) ||
+                administratorScopes.permits(current.getAttribute<Authentication>(Principal::class.java.name))
+        val scopes = if (permitted) requested else requested - AdministratorScopes.audiences.keys
         // An empty scope parameter means "all authorized scopes" to the delegate, so never pass one through.
         if (scopes.isEmpty()) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
-        return OAuth2RefreshTokenAuthenticationToken(
-            grant.refreshToken,
-            grant.principal as Authentication,
-            scopes,
-            grant.additionalParameters,
-        )
+        return AdministratorCheckedRefresh(grant, scopes, permitted)
     }
 
     private fun lockFamily(
