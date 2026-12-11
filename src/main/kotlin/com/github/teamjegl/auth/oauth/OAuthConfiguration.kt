@@ -355,6 +355,12 @@ class OAuthConfiguration(
                 "badge.award:read" to "badge-service",
                 "notification:read" to "notification-service",
                 "notification:write" to "notification-service",
+                // E1 (contracts/common-platform/e1-v0.1.0/auth-service/scopes.yaml): only the scopes the resource
+                // servers enforce today. social.group:*, social.membership:read and the content admin scopes are held.
+                "social.relationship:read" to "social-service",
+                "social.relationship:write" to "social-service",
+                "content.catalog:read" to "content-service",
+                "content.catalog:write" to "content-service",
             )
         private val serviceScopes =
             mapOf(
