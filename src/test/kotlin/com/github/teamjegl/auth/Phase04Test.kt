@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.doReturn
 import org.mockito.Mockito.mockingDetails
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
@@ -42,6 +43,7 @@ import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity
@@ -93,7 +95,7 @@ class Phase04Test {
     @MockitoSpyBean
     private lateinit var authorizations: OAuth2AuthorizationService
 
-    @Autowired
+    @MockitoSpyBean
     private lateinit var clients: RegisteredClientRepository
 
     @Autowired
@@ -1057,6 +1059,26 @@ class Phase04Test {
                 assertThat(response.first).isEqualTo(400)
                 assertThat(json.readTree(response.second).get("error").asText()).isEqualTo("invalid_grant")
             }
+        }
+    }
+
+    @Test
+    fun `a client no longer allowed the refresh grant is unauthorized_client before the requested scope is checked`() {
+        // SAS checks the client's refresh_token grant before the token's state and the requested scope.
+        val token = newSession().second.get("refresh_token").asText()
+        val bff = requireNotNull(clients.findByClientId("web-bff"))
+        val withoutRefresh =
+            RegisteredClient
+                .from(bff)
+                .authorizationGrantTypes { it.remove(AuthorizationGrantType.REFRESH_TOKEN) }
+                .build()
+        doReturn(withoutRefresh).`when`(clients).findByClientId("web-bff")
+        doReturn(withoutRefresh).`when`(clients).findById(bff.id)
+
+        for (scope in listOf("content.catalog:read", ADMIN_SCOPES)) {
+            val response = refresh(token, scope)
+            assertThat(response.first).isEqualTo(400)
+            assertThat(json.readTree(response.second).get("error").asText()).isEqualTo("unauthorized_client")
         }
     }
 

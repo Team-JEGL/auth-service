@@ -238,9 +238,13 @@ class RefreshRotation(
         current: OAuth2Authorization,
     ): AdministratorCheckedRefresh {
         val granted = current.authorizedScopes
-        // SAS order: an expired or invalidated refresh token is invalid_grant before the scope is compared.
+        val client = (grant.principal as OAuth2ClientAuthenticationToken).registeredClient
+        val refreshAllowed = client?.authorizationGrantTypes?.contains(AuthorizationGrantType.REFRESH_TOKEN) == true
+        // SAS order: a client not allowed the refresh grant is unauthorized_client, then an expired or invalidated
+        // refresh token is invalid_grant, both before the scope is compared.
         val rejection =
             when {
+                !refreshAllowed -> OAuth2ErrorCodes.UNAUTHORIZED_CLIENT
                 current.refreshToken?.isActive != true -> OAuth2ErrorCodes.INVALID_GRANT
                 !granted.containsAll(grant.scopes) -> OAuth2ErrorCodes.INVALID_SCOPE
                 else -> null
