@@ -862,6 +862,58 @@ class Phase04Test {
     }
 
     @Test
+    fun `delegated social and content scopes issue tokens for those resource servers`() {
+        val (session) = newSession()
+        val scope = "openid social.relationship:read social.relationship:write content.catalog:read content.catalog:write"
+        val encoded = exchangeCode(issueCode(session, scope)).get("access_token").asText()
+        val claims = signedClaims(encoded)
+        assertThat(json.readTree(SignedJWT.parse(encoded).payload.toString()).get("aud").isArray).isTrue()
+        assertThat(claims.audience).containsExactly("content-service", "social-service")
+        assertThat(claims.getStringClaim("scope"))
+            .isEqualTo("content.catalog:read content.catalog:write openid social.relationship:read social.relationship:write")
+        assertThat(UUID.fromString(claims.subject).version()).isEqualTo(7)
+        assertThat(claims.subject).isNotEqualTo(claims.getStringClaim("client_id"))
+        assertThat(claims.getStringListClaim("roles")).containsExactly("USER")
+        assertThat(claims.getStringListClaim("amr")).containsExactly("pwd")
+        assertThat(claims.getLongClaim("auth_time")).isPositive()
+        assertThat(claims.getStringClaim("sid")).isNotBlank()
+
+        val social = signedClaims(exchangeCode(issueCode(session, "openid social.relationship:read")).get("access_token").asText())
+        assertThat(social.audience).containsExactly("social-service")
+        assertThat(social.getStringClaim("scope")).isEqualTo("openid social.relationship:read")
+        val content = signedClaims(exchangeCode(issueCode(session, "content.catalog:read")).get("access_token").asText())
+        assertThat(content.audience).containsExactly("content-service")
+        assertThat(content.getStringClaim("scope")).isEqualTo("content.catalog:read")
+    }
+
+    @Test
+    fun `clients without delegated social and content scopes cannot obtain them`() {
+        for (scope in listOf("social.relationship:read", "social.relationship:write", "content.catalog:read", "content.catalog:write")) {
+            val bff = tokenRequest("client_credentials", mapOf("scope" to scope))
+            assertThat(bff.first).isEqualTo(400)
+            assertThat(json.readTree(bff.second).get("error").asText()).isEqualTo("invalid_scope")
+            val service = tokenRequest("client_credentials", mapOf("scope" to scope), "svc-auth-service", serviceClientKey)
+            assertThat(service.first).isEqualTo(400)
+            assertThat(json.readTree(service.second).get("error").asText()).isEqualTo("invalid_scope")
+        }
+    }
+
+    @Test
+    fun `held social and content scopes are not issued to the BFF`() {
+        val (session) = newSession()
+        for (scope in listOf("social.group:read", "social.group:write", "content.category:manage", "content.review:manage")) {
+            val response = authorize(session, "openid $scope")
+            val error =
+                UriComponentsBuilder
+                    .fromUriString(requireNotNull(response.redirectedUrl))
+                    .build()
+                    .queryParams
+                    .getFirst("error")
+            assertThat(error).isEqualTo("invalid_scope")
+        }
+    }
+
+    @Test
     fun `registration requires the BFF service token`() {
         val response = mvc.perform(post("/api/v1/accounts").contentType("application/json").content("{}")).andReturn().response
         assertThat(response.status).isEqualTo(401)
@@ -964,34 +1016,39 @@ class Phase04Test {
     private fun tokenRequest(
         grant: String,
         parameters: Map<String, String>,
+        client: String = "web-bff",
+        key: com.nimbusds.jose.jwk.RSAKey = clientKey,
     ): Pair<Int, String> {
         val request =
             post("/oauth2/token")
                 .contentType("application/x-www-form-urlencoded")
                 .param("grant_type", grant)
-                .param("client_id", "web-bff")
+                .param("client_id", client)
                 .param("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
-                .param("client_assertion", assertion())
+                .param("client_assertion", assertion(client, key))
         parameters.forEach { (name, value) -> request.param(name, value) }
         val response = mvc.perform(request).andReturn().response
         return response.status to response.contentAsString
     }
 
-    private fun assertion(): String {
+    private fun assertion(
+        client: String = "web-bff",
+        key: com.nimbusds.jose.jwk.RSAKey = clientKey,
+    ): String {
         val now = Instant.now()
         val claims =
             JWTClaimsSet
                 .Builder()
-                .issuer("web-bff")
-                .subject("web-bff")
+                .issuer(client)
+                .subject(client)
                 .audience("$ISSUER/oauth2/token")
                 .issueTime(Date.from(now))
                 .expirationTime(Date.from(now.plusSeconds(60)))
                 .jwtID(UUID.randomUUID().toString())
                 .build()
-        return SignedJWT(JWSHeader.Builder(JWSAlgorithm.RS256).keyID(clientKey.keyID).build(), claims)
+        return SignedJWT(JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.keyID).build(), claims)
             .apply {
-                sign(RSASSASigner(clientKey))
+                sign(RSASSASigner(key))
             }.serialize()
     }
 
@@ -1153,7 +1210,9 @@ class Phase04Test {
                 "auth.oauth.clients[0].post-logout-redirect-uri" to LOGOUT_REDIRECT,
                 // Unreachable on purpose: notifications stay in the outbox so the tests can observe them.
                 "auth.oauth.clients[0].back-channel-logout-uri" to "https://127.0.0.1:1/backchannel-logout",
-                "auth.oauth.clients[0].user-scopes" to "openid,auth.account:read,auth.session:manage,user.profile:read",
+                "auth.oauth.clients[0].user-scopes" to
+                    "openid,auth.account:read,auth.session:manage,user.profile:read," +
+                    "social.relationship:read,social.relationship:write,content.catalog:read,content.catalog:write",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.oauth.clients[1].id" to "svc-auth-service",
                 "auth.oauth.clients[1].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",

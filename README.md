@@ -7,6 +7,8 @@ Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka�
 - `spring.datasource.*`, `spring.kafka.bootstrap-servers`로 외부 저장소를 연결합니다. Flyway가 PostgreSQL 스키마를 관리합니다. Kafka에 `auth.account.events` 토픽을 준비합니다.
 - `auth.oauth.issuer`는 HTTPS 발급자 URL입니다. `auth.oauth.signing-jwk`는 외부에 마운트한 RS256 개인 RSA JWK 경로입니다. JWK에는 `kid`, `alg=RS256`, `use=sig`가 필요합니다.
 - `auth.oauth.clients[].id`, `jwks-uri`, `redirect-uri`, `user-scopes`, `service-scopes`로 환경별 OAuth 클라이언트를 구성합니다. BFF의 두 흐름은 각각 해당 종류의 scope를 명시합니다.
+  - `social.relationship:read`·`social.relationship:write`(audience `social-service`)와 `content.catalog:read`·`content.catalog:write`(audience `content-service`)는 사용자 위임 scope라서 Authorization Code 흐름을 가진 `web-bff`만 받을 수 있습니다. `service-scopes`로는 등록할 수 없고 client credentials로 요청하면 `invalid_scope`입니다. 이 scope를 쓰려면 배포 설정의 `web-bff` `user-scopes`에 추가합니다.
+  - E1 계약의 `social.group:*`, `social.membership:read`, `content.category:manage`, `content.review:manage`는 결정 전까지 발급하지 않으며, 설정에 넣으면 기동하지 않습니다.
 - `auth.account.minimum-password-length`, `maximum-failures`, `lock-duration`, `verification-lifetime`, `notification-url`, `verification-page`, `notification-timeout`을 지정합니다. 비밀번호와 잠금 정책 수치는 환경에서 정합니다. 관리자 scope 할당은 미확정입니다.
 - 가입·이메일 인증 API는 BFF의 서비스 Access Token을 요구합니다. `notification-url`은 이 단계에서 `POST /api/v1/emails` 모의 서버로 설정합니다.
 - 인증 메일 요청에는 `svc-auth-service` 서비스 토큰(`notification.email:send`, audience `notification-service`)을 `Authorization: Bearer`로 첨부합니다. Auth는 자기 토큰 엔드포인트에 `private_key_jwt` client credentials로 토큰을 요청하므로 `auth.oauth.clients`에 `svc-auth-service`와 해당 `service-scopes`를 등록해야 하며, 없으면 기동하지 않습니다.
