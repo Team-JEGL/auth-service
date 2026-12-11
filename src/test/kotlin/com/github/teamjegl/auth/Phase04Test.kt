@@ -1,8 +1,5 @@
 package com.github.teamjegl.auth
 
-import ch.qos.logback.classic.Logger
-import ch.qos.logback.classic.spi.ILoggingEvent
-import ch.qos.logback.core.read.ListAppender
 import com.github.teamjegl.auth.account.LoginDetails
 import com.github.teamjegl.auth.account.ServiceAccessTokens
 import com.github.teamjegl.auth.oauth.LoginSessions
@@ -27,7 +24,6 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockingDetails
-import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.simple.JdbcClient
@@ -746,32 +742,30 @@ class Phase04Test {
 
     @Test
     fun `an unexpected delivery failure keeps the outbox entry and logs no secret`() {
-        val logs = ListAppender<ILoggingEvent>().apply { start() }
-        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger
         val armed = AtomicBoolean(true)
         // A header value the JDK client rejects with an IllegalArgumentException quoting it.
         doAnswer { invocation ->
             if (armed.getAndSet(false)) "$HEADER_SECRET\nInjected: header" else invocation.callRealMethod()
         }.`when`(serviceTokens).current()
-        root.addAppender(logs)
+        val logs = CapturedLogs.attach()
         try {
             val address = "unexpected-${UUID.randomUUID()}@example.test"
             val registration = accountResponse("/api/v1/accounts", """{"email":"$address","password":"$PASSWORD"}""", serviceToken())
             assertThat(registration.status).isEqualTo(202)
             val key = requireNotNull(unexpectedMail.poll(MAIL_WAIT_SECONDS, TimeUnit.SECONDS))
             val failure =
-                logs.list.single { it.formattedMessage.startsWith("Verification email delivery failed unexpectedly") }
+                logs.events.single { it.formattedMessage.startsWith("Verification email delivery failed unexpectedly") }
             assertThat(failure.formattedMessage).contains(IllegalArgumentException::class.java.name)
             assertThat(failure.throwableProxy).isNull()
             val failedId = failure.argumentArray.first().toString()
             assertThat(failedId).isEqualTo(key)
-            logs.list.forEach { event ->
+            logs.events.forEach { event ->
                 val proxies = generateSequence(event.throwableProxy) { it.cause }.toList()
                 val texts = listOf(event.formattedMessage) + proxies.mapNotNull { it.message } + event.argumentArray.orEmpty().map { "$it" }
                 texts.forEach { text -> assertThat(text).doesNotContain(HEADER_SECRET) }
             }
         } finally {
-            root.detachAppender(logs)
+            logs.close()
             armed.set(false)
         }
     }

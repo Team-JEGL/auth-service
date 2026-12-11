@@ -2,8 +2,7 @@ package com.github.teamjegl.auth.account
 
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.Logger
-import ch.qos.logback.classic.spi.ILoggingEvent
-import ch.qos.logback.core.read.ListAppender
+import com.github.teamjegl.auth.CapturedLogs
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.crypto.RSASSAVerifier
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
@@ -37,6 +36,7 @@ class NotificationAuthenticationTest {
     private val mailAuthorizations = CopyOnWriteArrayList<String?>()
     private val mailBodies = CopyOnWriteArrayList<String>()
     private val issued = AtomicInteger()
+    private val captures = mutableListOf<CapturedLogs>()
 
     @Volatile private var tokenStatus = 200
 
@@ -63,7 +63,10 @@ class NotificationAuthenticationTest {
     private val base = "http://127.0.0.1:${server.address.port}"
 
     @AfterEach
-    fun stop() = server.stop(0)
+    fun stop() {
+        captures.forEach(CapturedLogs::close)
+        server.stop(0)
+    }
 
     @Test
     fun `mail carries a cached client credentials token obtained with a private key JWT`() {
@@ -247,7 +250,7 @@ class NotificationAuthenticationTest {
             levels.forEach { (name, level) -> (LoggerFactory.getLogger(name) as Logger).level = level }
         }
 
-        assertThat(logs.list.map { it.formattedMessage }).anySatisfy { assertThat(it).contains(DEBUG_CANARY) }
+        assertThat(logs.events.map { it.formattedMessage }).anySatisfy { assertThat(it).contains(DEBUG_CANARY) }
         assertThat(mailBodies[1]).contains(VERIFICATION_TOKEN)
         assertThat(tokenRequests).hasSize(3)
         assertNoSecrets(logs, null)
@@ -294,7 +297,7 @@ class NotificationAuthenticationTest {
             assertThat(failure).isInstanceOf(ServiceTokenException::class.java).hasNoCause()
             assertThat(failure?.message).doesNotContain(TOKEN_SECRET)
             assertNoSecrets(logs, failure)
-            assertThat(logs.list.map { it.formattedMessage }).noneSatisfy { assertThat(it).contains(TOKEN_SECRET) }
+            assertThat(logs.events.map { it.formattedMessage }).noneSatisfy { assertThat(it).contains(TOKEN_SECRET) }
         }
         assertThat(mailAuthorizations).isEmpty()
     }
@@ -457,24 +460,18 @@ class NotificationAuthenticationTest {
         bytes: Int,
     ) = json + " ".repeat(bytes - json.toByteArray().size)
 
-    private fun captureLogs(): ListAppender<ILoggingEvent> {
-        val root = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger
-        return ListAppender<ILoggingEvent>().apply {
-            start()
-            root.addAppender(this)
-        }
-    }
+    private fun captureLogs(): CapturedLogs = CapturedLogs.attach().also(captures::add)
 
     private fun assertNoSecrets(
-        logs: ListAppender<ILoggingEvent>,
+        logs: CapturedLogs,
         failure: Throwable?,
     ) {
-        (LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) as Logger).detachAppender(logs)
+        logs.close()
         val secrets =
             listOf("access-1", "access-2", ERROR_BODY_MARKER, ERROR_HEADER_MARKER, VERIFICATION_TOKEN, "bff.example.test/verify") +
                 tokenRequests.map { it.getValue("client_assertion") }
         val messages =
-            logs.list.flatMap { event ->
+            logs.events.flatMap { event ->
                 listOfNotNull(event.formattedMessage, event.throwableProxy?.message) + event.argumentArray.orEmpty().map { "$it" }
             } + generateSequence(failure) { it.cause }.flatMap { listOfNotNull(it.message, it.toString()) }.toList()
         messages.forEach { message -> secrets.forEach { assertThat(message).doesNotContain(it) } }
