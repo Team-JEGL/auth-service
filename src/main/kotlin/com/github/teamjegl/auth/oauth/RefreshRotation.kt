@@ -33,6 +33,7 @@ class AuthorizationPersistence {
         clients: RegisteredClientRepository,
         jdbc: JdbcClient,
         transaction: TransactionTemplate,
+        administratorScopes: AdministratorScopes,
     ): OAuth2AuthorizationService {
         val delegate = JdbcOAuth2AuthorizationService(operations, clients)
         return object : OAuth2AuthorizationService by delegate {
@@ -51,6 +52,27 @@ class AuthorizationPersistence {
                     .optional()
                     .orElse(true)
 
+            /**
+             * Code issuance (a code grant saved before any access token) stores the scopes the token endpoint will
+             * grant, so administrator scopes the user may not hold are dropped from the grant here. Later saves keep
+             * the grant as is: refresh only narrows the access token it issues (see [RefreshRotation]).
+             *
+             * Pushed authorization requests are disabled (pushedAuthorizationRequestEndpoint is not configured).
+             * Enabling them needs this hook to tell the pushed request record (saved without a user principal, which
+             * the OP login check below rejects) from code issuance, plus a test of the request_uri path.
+             */
+            private fun withoutIneligibleAdministratorScopes(authorization: OAuth2Authorization): OAuth2Authorization {
+                if (authorization.authorizationGrantType != AuthorizationGrantType.AUTHORIZATION_CODE ||
+                    authorization.accessToken != null
+                ) {
+                    return authorization
+                }
+                val principal = authorization.getAttribute<Authentication>(Principal::class.java.name)
+                val scopes = administratorScopes.narrow(authorization.authorizedScopes, principal)
+                if (scopes == authorization.authorizedScopes) return authorization
+                return OAuth2Authorization.from(authorization).authorizedScopes(scopes).build()
+            }
+
             private fun lockActiveAuthorization(id: String) {
                 jdbc
                     .sql("select id from oauth2_authorization where id = :id and not session_revoked for update")
@@ -60,8 +82,9 @@ class AuthorizationPersistence {
                     .orElseThrow { OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT) }
             }
 
-            override fun save(authorization: OAuth2Authorization) {
+            override fun save(requested: OAuth2Authorization) {
                 transaction.executeWithoutResult {
+                    val authorization = withoutIneligibleAdministratorScopes(requested)
                     val opLoginId =
                         if (authorization.authorizationGrantType == AuthorizationGrantType.AUTHORIZATION_CODE &&
                             authorization.accessToken == null
@@ -126,7 +149,8 @@ class AuthorizationPersistence {
         transaction: TransactionTemplate,
         authorizations: OAuth2AuthorizationService,
         revocations: SessionRevocations,
-    ) = RefreshRotation(jdbc, transaction, authorizations, revocations)
+        administratorScopes: AdministratorScopes,
+    ) = RefreshRotation(jdbc, transaction, authorizations, revocations, administratorScopes)
 }
 
 class RefreshRotation(
@@ -134,6 +158,7 @@ class RefreshRotation(
     private val transaction: TransactionTemplate,
     private val authorizations: OAuth2AuthorizationService,
     private val revocations: SessionRevocations,
+    private val administratorScopes: AdministratorScopes,
 ) {
     fun wrap(delegate: AuthenticationProvider): AuthenticationProvider =
         object : AuthenticationProvider by delegate {
@@ -198,7 +223,41 @@ class RefreshRotation(
             return null
         }
 
-        return delegate.authenticate(grant)
+        return delegate.authenticate(withEligibleScopes(grant, current))
+    }
+
+    /**
+     * Re-checks D-B16 on every refresh (RFC 6749 §6). The request must stay within the original grant, checked
+     * before anything is narrowed, so a scope that was never granted is `invalid_scope`. Administrator scopes the
+     * user may not hold now are then left out of the access token only: the delegate keeps the authorization's
+     * scopes, so the replacement refresh token has the same scope and a restored role applies on the next refresh.
+     * The single eligibility decision travels with the grant to the token customizer.
+     */
+    private fun withEligibleScopes(
+        grant: OAuth2RefreshTokenAuthenticationToken,
+        current: OAuth2Authorization,
+    ): AdministratorCheckedRefresh {
+        val granted = current.authorizedScopes
+        val client = (grant.principal as OAuth2ClientAuthenticationToken).registeredClient
+        val refreshAllowed = client?.authorizationGrantTypes?.contains(AuthorizationGrantType.REFRESH_TOKEN) == true
+        // SAS order: a client not allowed the refresh grant is unauthorized_client, then an expired or invalidated
+        // refresh token is invalid_grant, both before the scope is compared.
+        val rejection =
+            when {
+                !refreshAllowed -> OAuth2ErrorCodes.UNAUTHORIZED_CLIENT
+                current.refreshToken?.isActive != true -> OAuth2ErrorCodes.INVALID_GRANT
+                !granted.containsAll(grant.scopes) -> OAuth2ErrorCodes.INVALID_SCOPE
+                else -> null
+            }
+        if (rejection != null) throw OAuth2AuthenticationException(rejection)
+        val requested = grant.scopes.ifEmpty { granted }
+        val permitted =
+            requested.none(AdministratorScopes.audiences::containsKey) ||
+                administratorScopes.permits(current.getAttribute<Authentication>(Principal::class.java.name))
+        val scopes = if (permitted) requested else requested - AdministratorScopes.audiences.keys
+        // An empty scope parameter means "all authorized scopes" to the delegate, so never pass one through.
+        if (scopes.isEmpty()) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
+        return AdministratorCheckedRefresh(grant, scopes, permitted)
     }
 
     private fun lockFamily(

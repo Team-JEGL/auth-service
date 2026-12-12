@@ -223,7 +223,8 @@ class OAuthConfiguration(
 
     private fun registeredClient(client: OAuthPolicy.Client): RegisteredClient {
         require(client.jwksUri.isAbsolute)
-        require(client.userScopes.all { it in userAudiences || it in oidcScopes })
+        require(client.userScopes.all { it in delegatedAudiences || it in oidcScopes })
+        require(client.redirectUri != null || client.userScopes.none(AdministratorScopes.audiences::containsKey))
         require(client.serviceScopes.all { it in serviceScopes[client.id].orEmpty() })
         require(client.redirectUri == null || client.id == "web-bff")
         require(client.redirectUri == null || client.userScopes.any { it in userAudiences })
@@ -287,11 +288,14 @@ class OAuthConfiguration(
         }
 
     @Bean
-    fun tokenClaims(sessions: LoginSessions): OAuth2TokenCustomizer<JwtEncodingContext> =
+    fun tokenClaims(
+        sessions: LoginSessions,
+        administratorScopes: AdministratorScopes,
+    ): OAuth2TokenCustomizer<JwtEncodingContext> =
         OAuth2TokenCustomizer { context ->
             when (context.tokenType.value) {
                 OAuth2TokenType.ACCESS_TOKEN.value -> {
-                    customizeAccessToken(context, sessions)
+                    customizeAccessToken(context, sessions, administratorScopes)
                 }
 
                 OidcParameterNames.ID_TOKEN -> {
@@ -306,12 +310,18 @@ class OAuthConfiguration(
     private fun customizeAccessToken(
         context: JwtEncodingContext,
         sessions: LoginSessions,
+        administratorScopes: AdministratorScopes,
     ) {
         val client = context.registeredClient.clientId
         val service = context.authorizationGrantType == AuthorizationGrantType.CLIENT_CREDENTIALS
         val scopes = context.authorizedScopes
-        val mapping = if (service) serviceScopes[client].orEmpty() else userAudiences
-        if (scopes.any { it !in mapping && (service || it !in oidcScopes) }) {
+        val mapping = if (service) serviceScopes[client].orEmpty() else delegatedAudiences
+        // D-B16: code issuance and refresh already narrow the scopes; this re-check fails closed if the role was
+        // revoked after the code was issued. A refresh carries its single decision, so the role is not read twice.
+        val ineligibleAdministrator =
+            !service && scopes.any(AdministratorScopes.audiences::containsKey) && !administratorPermitted(context, administratorScopes)
+        val unregistered = scopes.any { it !in mapping && (service || it !in oidcScopes) }
+        if (ineligibleAdministrator || unregistered) {
             throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
         }
         val audience = scopes.mapNotNull(mapping::get).distinct().sorted()
@@ -341,6 +351,15 @@ class OAuthConfiguration(
         }
     }
 
+    private fun administratorPermitted(
+        context: JwtEncodingContext,
+        administratorScopes: AdministratorScopes,
+    ): Boolean =
+        when (val grant = context.getAuthorizationGrant<org.springframework.security.core.Authentication>()) {
+            is AdministratorCheckedRefresh -> grant.administratorPermitted
+            else -> administratorScopes.permits(context.getPrincipal())
+        }
+
     companion object {
         private val oidcScopes = setOf("openid", "profile", "email", "offline_access")
         private val userAudiences =
@@ -356,12 +375,14 @@ class OAuthConfiguration(
                 "notification:read" to "notification-service",
                 "notification:write" to "notification-service",
                 // E1 (contracts/common-platform/e1-v0.1.0/auth-service/scopes.yaml): only the scopes the resource
-                // servers enforce today. social.group:*, social.membership:read and the content admin scopes are held.
+                // servers enforce today. social.group:* and social.membership:read are held. The content admin scopes
+                // are in AdministratorScopes (D-B16: ADMIN role and MFA).
                 "social.relationship:read" to "social-service",
                 "social.relationship:write" to "social-service",
                 "content.catalog:read" to "content-service",
                 "content.catalog:write" to "content-service",
             )
+        private val delegatedAudiences = userAudiences + AdministratorScopes.audiences
         private val serviceScopes =
             mapOf(
                 "web-bff" to mapOf("auth.account:register" to "auth-service"),
