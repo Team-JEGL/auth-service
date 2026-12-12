@@ -1037,23 +1037,7 @@ class Phase04Test {
     @Test
     fun `an inactive refresh token is invalid_grant before the requested scope is checked`() {
         // SAS rejects an expired or invalidated refresh token before it compares the requested scope.
-        val expired = newSession().second.get("refresh_token").asText()
-        jdbc
-            .sql(
-                """
-                update oauth2_authorization
-                set refresh_token_issued_at = current_timestamp - interval '2 seconds',
-                    refresh_token_expires_at = current_timestamp - interval '1 second'
-                where id = :id
-                """.trimIndent(),
-            ).param("id", requireNotNull(authorizations.findByToken(expired, OAuth2TokenType.REFRESH_TOKEN)).id)
-            .update()
-
-        val invalidated = newSession().second.get("refresh_token").asText()
-        val authorization = requireNotNull(authorizations.findByToken(invalidated, OAuth2TokenType.REFRESH_TOKEN))
-        authorizations.save(OAuth2Authorization.from(authorization).invalidate(requireNotNull(authorization.refreshToken).token).build())
-
-        for (token in listOf(expired, invalidated)) {
+        for (token in listOf(expiredRefreshToken(), invalidatedRefreshToken())) {
             for (scope in listOf("content.catalog:read", ADMIN_SCOPES)) {
                 val response = refresh(token, scope)
                 assertThat(response.first).isEqualTo(400)
@@ -1062,10 +1046,34 @@ class Phase04Test {
         }
     }
 
+    private fun expiredRefreshToken(): String {
+        val token = newSession().second.get("refresh_token").asText()
+        jdbc
+            .sql(
+                """
+                update oauth2_authorization
+                set refresh_token_issued_at = current_timestamp - interval '2 seconds',
+                    refresh_token_expires_at = current_timestamp - interval '1 second'
+                where id = :id
+                """.trimIndent(),
+            ).param("id", requireNotNull(authorizations.findByToken(token, OAuth2TokenType.REFRESH_TOKEN)).id)
+            .update()
+        return token
+    }
+
+    private fun invalidatedRefreshToken(): String {
+        val token = newSession().second.get("refresh_token").asText()
+        val authorization = requireNotNull(authorizations.findByToken(token, OAuth2TokenType.REFRESH_TOKEN))
+        authorizations.save(OAuth2Authorization.from(authorization).invalidate(requireNotNull(authorization.refreshToken).token).build())
+        return token
+    }
+
     @Test
     fun `a client no longer allowed the refresh grant is unauthorized_client before the requested scope is checked`() {
         // SAS checks the client's refresh_token grant before the token's state and the requested scope.
-        val token = newSession().second.get("refresh_token").asText()
+        val active = newSession().second.get("refresh_token").asText()
+        // Inactive tokens pin the grant check ahead of the isActive check: they must not be invalid_grant.
+        val tokens = listOf(active, expiredRefreshToken(), invalidatedRefreshToken())
         val bff = requireNotNull(clients.findByClientId("web-bff"))
         val withoutRefresh =
             RegisteredClient
@@ -1075,10 +1083,12 @@ class Phase04Test {
         doReturn(withoutRefresh).`when`(clients).findByClientId("web-bff")
         doReturn(withoutRefresh).`when`(clients).findById(bff.id)
 
-        for (scope in listOf("content.catalog:read", ADMIN_SCOPES)) {
-            val response = refresh(token, scope)
-            assertThat(response.first).isEqualTo(400)
-            assertThat(json.readTree(response.second).get("error").asText()).isEqualTo("unauthorized_client")
+        for (token in tokens) {
+            for (scope in listOf("content.catalog:read", ADMIN_SCOPES)) {
+                val response = refresh(token, scope)
+                assertThat(response.first).isEqualTo(400)
+                assertThat(json.readTree(response.second).get("error").asText()).isEqualTo("unauthorized_client")
+            }
         }
     }
 
