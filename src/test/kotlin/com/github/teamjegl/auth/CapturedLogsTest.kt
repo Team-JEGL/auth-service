@@ -64,6 +64,10 @@ class CapturedLogsTest {
             assertThat(firstWritten.await(5, TimeUnit.SECONDS)).isTrue()
             assertThat(logs.events).hasSizeGreaterThanOrEqualTo(WRITERS)
             reading.countDown()
+            // Best effort only: writers are released just before the reads start, so reads and writes very likely
+            // overlap, but the scheduler may still let every writer finish before the first snapshot. The
+            // deterministic "a write lands mid-iteration" case is `captured events can be iterated while another
+            // thread logs`; this test adds volume and per-writer ordering on top of it.
             assertThat(readUntilDone(logs, done)).isPositive()
             done.forEach { it.get(5, TimeUnit.SECONDS) }
         } finally {
@@ -111,6 +115,8 @@ class CapturedLogsTest {
         val appending = CountDownLatch(1)
         val release = CountDownLatch(1)
         // Formatting happens inside CapturedLogs.append, under the appender lock, so this parks an append mid-way.
+        // It waits without a time limit: only the test releases it, once the closer is seen BLOCKED (or in finally),
+        // so a slow machine cannot let the append finish first and turn a correct close() into a TERMINATED closer.
         val parked =
             object {
                 private val first = AtomicBoolean(true)
@@ -118,31 +124,38 @@ class CapturedLogsTest {
                 override fun toString(): String {
                     if (first.getAndSet(false)) {
                         appending.countDown()
-                        release.await(5, TimeUnit.SECONDS)
+                        release.await()
                     }
                     return "in-flight"
                 }
             }
-        val writer = Thread { log.info("{}", parked) }.apply { start() }
+        val writer = Thread { log.info("{}", parked) }.apply { isDaemon = true }
+        var closer: Thread? = null
         try {
+            writer.start()
             assertThat(appending.await(5, TimeUnit.SECONDS)).isTrue()
             val afterClose = AtomicReference<List<String>>()
-            val closer =
+            closer =
                 Thread {
                     logs.close()
                     afterClose.set(logs.events.map { it.formattedMessage })
-                }.apply { start() }
+                }.apply {
+                    isDaemon = true
+                    start()
+                }
 
             // close() must wait for the lock the parked append holds instead of returning around it.
-            assertThat(settledState(closer)).isEqualTo(Thread.State.BLOCKED)
+            assertThat(settledState(closer, OBSERVE_TIMEOUT_SECONDS)).isEqualTo(Thread.State.BLOCKED)
             release.countDown()
-            closer.join(TimeUnit.SECONDS.toMillis(5))
+            closer.join(TimeUnit.SECONDS.toMillis(JOIN_TIMEOUT_SECONDS))
             assertThat(closer.isAlive).isFalse()
             assertThat(afterClose.get()).containsExactly("in-flight")
         } finally {
             release.countDown()
-            writer.join(TimeUnit.SECONDS.toMillis(5))
+            closer?.join(TimeUnit.SECONDS.toMillis(JOIN_TIMEOUT_SECONDS))
+            writer.join(TimeUnit.SECONDS.toMillis(JOIN_TIMEOUT_SECONDS))
         }
+        assertThat(writer.isAlive).isFalse()
         log.info("after")
         assertThat(logs.events.map { it.formattedMessage }).containsExactly("in-flight")
     }
@@ -158,9 +171,12 @@ class CapturedLogsTest {
         assertThat(logs.events.map { it.formattedMessage }).containsExactly("before")
     }
 
-    /** Waits until [thread] either blocks on a monitor or finishes, and returns which. */
-    private fun settledState(thread: Thread): Thread.State {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+    /** Waits up to [timeoutSeconds] until [thread] either blocks on a monitor or finishes, and returns which. */
+    private fun settledState(
+        thread: Thread,
+        timeoutSeconds: Long,
+    ): Thread.State {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         while (System.nanoTime() < deadline) {
             val state = thread.state
             if (state == Thread.State.BLOCKED || state == Thread.State.TERMINATED) return state
@@ -179,5 +195,7 @@ class CapturedLogsTest {
     private companion object {
         const val WRITERS = 4
         const val EVENTS_PER_WRITER = 500
+        const val OBSERVE_TIMEOUT_SECONDS = 5L
+        const val JOIN_TIMEOUT_SECONDS = 5L
     }
 }
