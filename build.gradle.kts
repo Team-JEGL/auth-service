@@ -47,7 +47,7 @@ dependencies {
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.testcontainers:testcontainers-postgresql")
     testImplementation("org.testcontainers:testcontainers-kafka")
-    testImplementation("com.networknt:json-schema-validator:2.0.8")
+    testImplementation("com.networknt:json-schema-validator:3.0.9")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 
     detektCli("io.gitlab.arturbosch.detekt:detekt-cli:1.23.8:all")
