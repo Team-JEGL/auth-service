@@ -242,10 +242,10 @@ class NotificationAuthenticationTest {
                 .toBodilessEntity()
             mail().sendTo("debug@example.test")
             tokenStatus = 400
-            runCatching { tokens().current() }
+            assertThatThrownBy { tokens().current() }.isInstanceOf(ServiceTokenException::class.java)
             tokenStatus = 200
             mailFailure = 500
-            runCatching { mail().sendTo("debug@example.test") }
+            assertThatThrownBy { mail().sendTo("debug@example.test") }.isInstanceOf(NotificationDeliveryException::class.java)
         } finally {
             levels.forEach { (name, level) -> (LoggerFactory.getLogger(name) as Logger).level = level }
         }
