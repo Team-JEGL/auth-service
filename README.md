@@ -1,6 +1,6 @@
 # auth-service
 
-Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka가 필요합니다. 빌드와 검증은 `./gradlew check koverVerify`로 실행합니다. 통합 테스트는 Testcontainers와 로컬 HTTP 모의 서버를 사용합니다.
+Phase 04 Ggyaal Platform(꺌) 인증 서비스입니다. Java 25, PostgreSQL, Kafka가 필요합니다. 빌드와 검증은 `./gradlew check koverVerify`로 실행합니다. 통합 테스트는 Testcontainers와 로컬 HTTP 모의 서버를 사용합니다.
 
 ## 실행 설정
 
