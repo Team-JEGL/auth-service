@@ -31,6 +31,14 @@ class AccountsTest {
                     assertThat(at).isEqualTo(now)
                     return true
                 }
+
+                override fun provisionAiAccount(
+                    id: UUID,
+                    provisioningKey: String,
+                    at: Instant,
+                ): ProvisionedAiAccount = error("unexpected AI account provisioning")
+
+                override fun findAiAccount(id: UUID): AiAccount? = error("unexpected AI account lookup")
             }
         val accounts =
             Accounts(store, { it }, Clock.fixed(now, ZoneOffset.UTC), 12, Duration.ofMinutes(10))

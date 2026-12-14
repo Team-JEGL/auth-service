@@ -9,6 +9,19 @@ import java.util.Base64
 import java.util.HexFormat
 import java.util.UUID
 
+data class AiAccount(
+    val id: UUID,
+    val accountType: AccountType,
+    val provisioningKey: String,
+    val createdAt: Instant,
+    val activatedAt: Instant,
+)
+
+data class ProvisionedAiAccount(
+    val account: AiAccount,
+    val created: Boolean,
+)
+
 interface AccountStore {
     fun register(
         id: UUID,
@@ -22,6 +35,14 @@ interface AccountStore {
         digest: String,
         at: Instant,
     ): Boolean
+
+    fun provisionAiAccount(
+        id: UUID,
+        provisioningKey: String,
+        at: Instant,
+    ): ProvisionedAiAccount
+
+    fun findAiAccount(id: UUID): AiAccount?
 }
 
 fun interface VerificationEmail {
@@ -54,9 +75,18 @@ class Accounts(
 
     fun verify(token: String): Boolean = token.length in 1..128 && store.activate(digest(token), clock.instant())
 
+    fun provisionAiAccount(provisioningKey: String): ProvisionedAiAccount {
+        require(PROVISIONING_KEY_PATTERN.matches(provisioningKey))
+        val now = clock.instant()
+        return store.provisionAiAccount(uuidV7(now), provisioningKey, now)
+    }
+
+    fun findAiAccount(id: UUID): AiAccount? = store.findAiAccount(id)
+
     companion object {
         private const val VERSION_7_BITS = 0x7000L
         private const val VARIANT_RANDOM_MASK = 0x3fff_ffff_ffff_ffffL
+        private val PROVISIONING_KEY_PATTERN = Regex("^[A-Za-z0-9._:@/-]{1,128}$")
         private val random = SecureRandom()
 
         internal fun uuidV7(now: Instant): UUID =
