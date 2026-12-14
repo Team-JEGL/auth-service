@@ -8,9 +8,10 @@ import org.springframework.stereotype.Component
 import java.util.UUID
 
 /**
- * D-B16: E1 `kind: admin` scopes are delegated only to an account that currently holds the ADMIN role and whose
- * authentication behind the grant completed MFA. Ineligible requests lose these scopes instead of failing, as
- * RFC 6749 §3.3 allows, so a BFF that asks every user for one fixed scope set keeps working for regular users.
+ * D-B16 & D-V41-28: Administrator scopes (`kind: admin` from E1 `scopes.yaml` plus AI management and kill-switch
+ * scopes) are delegated only to an account that currently holds the ADMIN role and whose authentication behind the
+ * grant completed MFA. Ineligible requests lose these scopes instead of failing, as RFC 6749 §3.3 allows, so a BFF
+ * that asks every user for one fixed scope set keeps working for regular users.
  */
 @Component
 class AdministratorScopes(
@@ -42,11 +43,19 @@ class AdministratorScopes(
     companion object {
         private const val ADMIN_AUTHORITY = "ROLE_ADMIN"
 
-        /** E1 scopes.yaml `kind: admin` entries in use. challenge:manage and badge:manage stay unregistered. */
+        /**
+         * Administrator scopes requiring ADMIN role and completed MFA: E1 `scopes.yaml` `kind: admin` entries
+         * (content, challenge, badge; D-B16) and AI management / kill-switch scopes (D-V41-28).
+         */
         val audiences: Map<String, String> =
             mapOf(
                 "content.review:manage" to "content-service",
                 "content.category:manage" to "content-service",
+                "challenge:manage" to "challenge-service",
+                "badge:manage" to "badge-service",
+                "ai.agent:admin" to "ai-agent-service",
+                "ai.kill-switch:approve" to "ai-agent-service",
+                "ai.kill-switch:release" to "ai-agent-service",
             )
     }
 }
