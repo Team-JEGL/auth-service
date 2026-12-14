@@ -22,8 +22,12 @@ import org.springframework.security.config.Customizer.withDefaults
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
+import org.springframework.security.oauth2.core.OAuth2Error
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes
+import org.springframework.security.oauth2.core.OAuth2TokenValidator
+import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult
 import org.springframework.security.oauth2.core.oidc.endpoint.OidcParameterNames
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm
 import org.springframework.security.oauth2.jwt.Jwt
@@ -290,7 +294,29 @@ class OAuthConfiguration(
     @Bean
     fun jwtDecoder(key: RSAKey): JwtDecoder =
         NimbusJwtDecoder.withPublicKey(key.toRSAPublicKey()).signatureAlgorithm(SignatureAlgorithm.RS256).build().apply {
-            setJwtValidator(JwtValidators.createDefaultWithIssuer(policy.issuer.toString()))
+            setJwtValidator(
+                DelegatingOAuth2TokenValidator(
+                    JwtValidators.createDefaultWithIssuer(policy.issuer.toString()),
+                    accessTokenContractValidator(key.keyID),
+                ),
+            )
+        }
+
+    // AUTH_INTERFACE.md §4.1–4.2: enforce kid match, mandatory exp/iat (<= 60s skew), and mandatory jti.
+    private fun accessTokenContractValidator(expectedKid: String): OAuth2TokenValidator<Jwt> =
+        OAuth2TokenValidator { jwt ->
+            val maxIssuedAt = Instant.now().plus(MAX_CLOCK_SKEW)
+            val valid =
+                jwt.headers["kid"] == expectedKid &&
+                    jwt.expiresAt != null &&
+                    jwt.issuedAt != null &&
+                    !requireNotNull(jwt.issuedAt).isAfter(maxIssuedAt) &&
+                    !jwt.id.isNullOrBlank()
+            if (valid) {
+                OAuth2TokenValidatorResult.success()
+            } else {
+                OAuth2TokenValidatorResult.failure(OAuth2Error("invalid_token", "The access token is invalid", null))
+            }
         }
 
     @Bean
@@ -367,6 +393,7 @@ class OAuthConfiguration(
         }
 
     companion object {
+        private val MAX_CLOCK_SKEW: Duration = Duration.ofSeconds(60)
         private val oidcScopes = setOf("openid", "profile", "email", "offline_access")
         private val userAudiences =
             mapOf(

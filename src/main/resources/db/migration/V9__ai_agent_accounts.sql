@@ -17,9 +17,29 @@ alter table account
             and password_hash is null
             and not administrator
             and mfa_secret is null
+            and mfa_last_step is null
+            and not mfa_recovery_required
+            and mfa_failures = 0
+            and mfa_locked_until is null
+            and failures = 0
+            and locked_until is null
             and verification_digest is null
             and verification_expires is null
             and activated_at is not null
             and provisioning_key is not null
         )
     );
+
+create function enforce_human_mfa_recovery_code() returns trigger language plpgsql as $$
+begin
+    if not exists (
+        select 1 from account where id = new.account_id and account_type = 'HUMAN'
+    ) then
+        raise exception 'MFA recovery codes require a HUMAN account' using errcode = '23514';
+    end if;
+    return new;
+end;
+$$;
+
+create trigger mfa_recovery_code_human_only before insert or update on mfa_recovery_code
+    for each row execute function enforce_human_mfa_recovery_code();

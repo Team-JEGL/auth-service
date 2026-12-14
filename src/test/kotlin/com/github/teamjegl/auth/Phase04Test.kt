@@ -1,6 +1,9 @@
 package com.github.teamjegl.auth
 
+import com.github.teamjegl.auth.account.AdministratorMfa
 import com.github.teamjegl.auth.account.LoginDetails
+import com.github.teamjegl.auth.account.MfaAction
+import com.github.teamjegl.auth.account.MfaResult
 import com.github.teamjegl.auth.account.ServiceAccessTokens
 import com.github.teamjegl.auth.oauth.AdministratorScopes
 import com.github.teamjegl.auth.oauth.LoginSessions
@@ -18,6 +21,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.common.serialization.StringDeserializer
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -110,6 +114,9 @@ class Phase04Test {
 
     @Autowired
     private lateinit var administratorScopes: AdministratorScopes
+
+    @Autowired
+    private lateinit var administratorMfa: AdministratorMfa
 
     @Autowired
     private lateinit var transaction: TransactionTemplate
@@ -564,6 +571,7 @@ class Phase04Test {
         response: MockHttpServletResponse,
         status: Int,
         code: String,
+        expectedInstance: String = "/api/v1/sessions",
     ) {
         assertThat(response.status).isEqualTo(status)
         assertThat(response.contentType).startsWith("application/problem+json")
@@ -571,7 +579,7 @@ class Phase04Test {
         val problem = json.readTree(response.contentAsString)
         assertThat(problem.get("status").asInt()).isEqualTo(status)
         assertThat(problem.get("code").asText()).isEqualTo(code)
-        assertThat(problem.get("instance").asText()).isEqualTo("/api/v1/sessions")
+        assertThat(problem.get("instance").asText()).isEqualTo(expectedInstance)
         assertThat(problem.get("traceId").asText()).matches("[0-9a-f]{32}")
     }
 
@@ -1204,32 +1212,70 @@ class Phase04Test {
 
     @Test
     fun `AI account provisioning rejects unauthenticated, human, and unauthorized service tokens`() {
+        val path = "/api/v1/internal/ai-accounts"
         val body = """{"provisioningKey":"agent-authz-${UUID.randomUUID()}"}"""
 
         val unauthenticated =
             mvc
-                .perform(post("/api/v1/internal/ai-accounts").contentType("application/json").content(body))
+                .perform(post(path).contentType("application/json").content(body))
                 .andReturn()
                 .response
-        assertSessionProblem(unauthenticated, 401, "AUTH_UNAUTHENTICATED")
+        assertSessionProblem(unauthenticated, 401, "AUTH_UNAUTHENTICATED", path)
 
         val (_, userTokens) = newSession()
-        val humanAttempt = accountResponse("/api/v1/internal/ai-accounts", body, userTokens.get("access_token").asText())
-        assertSessionProblem(humanAttempt, 403, "AUTH_INSUFFICIENT_SCOPE")
+        val humanAttempt = accountResponse(path, body, userTokens.get("access_token").asText())
+        assertSessionProblem(humanAttempt, 403, "AUTH_INSUFFICIENT_SCOPE", path)
         assertThat(humanAttempt.getHeader("WWW-Authenticate")).contains("auth.ai-account:provision")
 
         val adminToken =
             exchangeCode(issueCode(administratorSession(), "openid auth.account:read $P1_ADMIN_SCOPES"))
                 .get("access_token")
                 .asText()
-        assertSessionProblem(accountResponse("/api/v1/internal/ai-accounts", body, adminToken), 403, "AUTH_INSUFFICIENT_SCOPE")
+        assertSessionProblem(accountResponse(path, body, adminToken), 403, "AUTH_INSUFFICIENT_SCOPE", path)
 
-        assertSessionProblem(accountResponse("/api/v1/internal/ai-accounts", body, serviceToken()), 403, "AUTH_INSUFFICIENT_SCOPE")
+        assertSessionProblem(accountResponse(path, body, serviceToken()), 403, "AUTH_INSUFFICIENT_SCOPE", path)
         val gatewayToken = aiServiceToken("svc-ai-gateway", aiGatewayClientKey, "ai.task:read", "ai-agent-service")
-        assertSessionProblem(accountResponse("/api/v1/internal/ai-accounts", body, gatewayToken), 401, "AUTH_UNAUTHENTICATED")
+        assertSessionProblem(accountResponse(path, body, gatewayToken), 401, "AUTH_UNAUTHENTICATED", path)
         val inferenceOnlyToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "ai.inference:invoke", "ai-gateway")
-        assertSessionProblem(accountResponse("/api/v1/internal/ai-accounts", body, inferenceOnlyToken), 401, "AUTH_UNAUTHENTICATED")
+        assertSessionProblem(accountResponse(path, body, inferenceOnlyToken), 401, "AUTH_UNAUTHENTICATED", path)
     }
+
+    @Test
+    fun `AI account provisioning rejects tokens violating kid, exp, iat, or jti JWT contract rules`() {
+        val path = "/api/v1/internal/ai-accounts"
+        val body = """{"provisioningKey":"agent-jwt-${UUID.randomUUID()}"}"""
+        val now = Instant.now()
+        val base =
+            JWTClaimsSet
+                .Builder()
+                .issuer(ISSUER)
+                .subject("svc-ai-agent")
+                .audience("auth-service")
+                .claim("client_id", "svc-ai-agent")
+                .claim("scope", "auth.ai-account:provision")
+                .issueTime(Date.from(now))
+                .expirationTime(Date.from(now.plusSeconds(300)))
+                .jwtID(UUID.randomUUID().toString())
+        val malformedTokens =
+            listOf(
+                signTestJwt(base.build(), kid = "wrong-kid"),
+                signTestJwt(JWTClaimsSet.Builder(base.build()).expirationTime(null).build()),
+                signTestJwt(JWTClaimsSet.Builder(base.build()).issueTime(null).build()),
+                signTestJwt(JWTClaimsSet.Builder(base.build()).issueTime(Date.from(now.plusSeconds(120))).build()),
+                signTestJwt(JWTClaimsSet.Builder(base.build()).jwtID(null).build()),
+            )
+        for (token in malformedTokens) {
+            assertSessionProblem(accountResponse(path, body, token), 401, "AUTH_UNAUTHENTICATED", path)
+        }
+    }
+
+    private fun signTestJwt(
+        claims: JWTClaimsSet,
+        kid: String = signingKey.keyID,
+    ): String =
+        SignedJWT(JWSHeader.Builder(JWSAlgorithm.RS256).keyID(kid).build(), claims)
+            .apply { sign(RSASSASigner(signingKey)) }
+            .serialize()
 
     @Test
     fun `AI account provisioning is idempotent under replay and concurrency and hides human accounts`() {
@@ -1290,63 +1336,81 @@ class Phase04Test {
     }
 
     @Test
-    fun `V9 migration defaults human accounts and enforces AI_AGENT invariants without outbox events`() {
-        val humanId = accountId(createSessionAccount())
-        val humanType =
+    fun `V9 migration upgrades existing V8 human rows and enforces AI_AGENT invariants without outbox events`() {
+        val upgradeSchema = "v9_upgrade_${UUID.randomUUID().toString().replace("-", "")}"
+        jdbc.sql("create schema $upgradeSchema").update()
+        try {
+            Flyway
+                .configure()
+                .dataSource(postgres.jdbcUrl, postgres.username, postgres.password)
+                .schemas(upgradeSchema)
+                .locations("classpath:db/migration")
+                .target("8")
+                .load()
+                .migrate()
+            val legacyId = UUID.randomUUID()
             jdbc
-                .sql("select account_type from account where id = :id")
-                .param("id", humanId)
-                .query(String::class.java)
-                .single()
-        assertThat(humanType).isEqualTo("HUMAN")
+                .sql("insert into $upgradeSchema.account (id, email, password_hash) values (:id, :email, 'legacy-hash')")
+                .param("id", legacyId)
+                .param("email", "legacy-$legacyId@example.test")
+                .update()
+            Flyway
+                .configure()
+                .dataSource(postgres.jdbcUrl, postgres.username, postgres.password)
+                .schemas(upgradeSchema)
+                .locations("classpath:db/migration")
+                .load()
+                .migrate()
+            val upgradedType =
+                jdbc
+                    .sql("select account_type from $upgradeSchema.account where id = :id")
+                    .param("id", legacyId)
+                    .query(String::class.java)
+                    .single()
+            assertThat(upgradedType).isEqualTo("HUMAN")
+        } finally {
+            jdbc.sql("drop schema if exists $upgradeSchema cascade").update()
+        }
 
         val provisionToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
         val created =
             accountResponse("/api/v1/internal/ai-accounts", """{"provisioningKey":"agent-v9-${UUID.randomUUID()}"}""", provisionToken)
         assertThat(created.status).isEqualTo(201)
         val aiUuid = UUID.fromString(json.readTree(created.contentAsString).get("accountId").asText())
+        assertThat(countByAccount("verification_email_outbox", aiUuid)).isZero()
+        assertThat(countByAccount("activation_outbox", aiUuid)).isZero()
+        assertV9ConstraintsRejectInvalidStates(aiUuid)
+    }
 
-        val emailOutboxCount =
-            jdbc
-                .sql("select count(*) from verification_email_outbox where account_id = :id")
-                .param("id", aiUuid)
-                .query(Int::class.java)
-                .single()
-        assertThat(emailOutboxCount).isZero()
-        val activationOutboxCount =
-            jdbc
-                .sql("select count(*) from activation_outbox where account_id = :id")
-                .param("id", aiUuid)
-                .query(Int::class.java)
-                .single()
-        assertThat(activationOutboxCount).isZero()
+    private fun countByAccount(
+        table: String,
+        accountId: UUID,
+    ): Int =
+        jdbc
+            .sql("select count(*) from $table where account_id = :id")
+            .param("id", accountId)
+            .query(Int::class.java)
+            .single()
 
-        assertThatThrownBy {
-            jdbc
-                .sql(
-                    """
-                    insert into account (id, email, password_hash, account_type, provisioning_key, activated_at)
-                    values (:id, :email, 'hash', 'AI_AGENT', :key, current_timestamp)
-                    """.trimIndent(),
-                ).param("id", UUID.randomUUID())
-                .param("email", "bad-ai-${UUID.randomUUID()}@example.test")
-                .param("key", "bad-key-${UUID.randomUUID()}")
-                .update()
-        }.isInstanceOf(DataIntegrityViolationException::class.java)
-        assertThatThrownBy {
-            jdbc
-                .sql("update account set administrator = true where id = :id")
-                .param("id", aiUuid)
-                .update()
-        }.isInstanceOf(DataIntegrityViolationException::class.java)
-        assertThatThrownBy {
-            jdbc
-                .sql(
-                    "insert into account (id, account_type, provisioning_key, activated_at) " +
-                        "values (:id, 'HUMAN', null, current_timestamp)",
-                ).param("id", UUID.randomUUID())
-                .update()
-        }.isInstanceOf(DataIntegrityViolationException::class.java)
+    private fun assertV9ConstraintsRejectInvalidStates(aiUuid: UUID) {
+        val invalidStatements =
+            listOf(
+                """
+                insert into account (id, email, password_hash, account_type, provisioning_key, activated_at)
+                values ('${UUID.randomUUID()}', 'bad-ai-${UUID.randomUUID()}@example.test', 'hash',
+                    'AI_AGENT', 'bad-key-${UUID.randomUUID()}', current_timestamp)
+                """.trimIndent(),
+                "update account set administrator = true where id = '$aiUuid'",
+                "update account set mfa_recovery_required = true where id = '$aiUuid'",
+                "update account set mfa_failures = 1 where id = '$aiUuid'",
+                "update account set failures = 1 where id = '$aiUuid'",
+                "insert into mfa_recovery_code (account_id, digest) values ('$aiUuid', '${"a".repeat(64)}')",
+                "insert into account (id, account_type, provisioning_key, activated_at) " +
+                    "values ('${UUID.randomUUID()}', 'HUMAN', null, current_timestamp)",
+            )
+        for (sql in invalidStatements) {
+            assertThatThrownBy { jdbc.sql(sql).update() }.isInstanceOf(DataIntegrityViolationException::class.java)
+        }
     }
 
     @Test
@@ -1381,6 +1445,11 @@ class Phase04Test {
         assertThatThrownBy { authorizations.save(forgedAuthorization) }
             .isInstanceOf(OAuth2AuthenticationException::class.java)
         assertThat(administratorScopes.permits(forgedAuth)).isFalse()
+
+        // Direct AdministratorMfa challenge rejects AI_AGENT accounts
+        val aiMfaChallenge = administratorMfa.begin(aiId, 0)
+        assertThat(administratorMfa.enrollment(aiMfaChallenge)).isNull()
+        assertThat(administratorMfa.submit(aiMfaChallenge, MfaAction.VERIFY, "000000")).isEqualTo(MfaResult.Expired)
 
         // Password reset and social login endpoints are not exposed and remain denied
         val passwordReset =
