@@ -33,6 +33,7 @@ import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm
 import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.security.oauth2.jwt.JwtDecoder
 import org.springframework.security.oauth2.jwt.JwtValidators
+import org.springframework.security.oauth2.jwt.MappedJwtClaimSetConverter
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationProvider
@@ -292,8 +293,15 @@ class OAuthConfiguration(
     fun jwkSource(key: RSAKey): JWKSource<SecurityContext> = ImmutableJWKSet(JWKSet(key))
 
     @Bean
-    fun jwtDecoder(key: RSAKey): JwtDecoder =
-        NimbusJwtDecoder.withPublicKey(key.toRSAPublicKey()).signatureAlgorithm(SignatureAlgorithm.RS256).build().apply {
+    fun jwtDecoder(key: RSAKey): JwtDecoder {
+        val defaults = MappedJwtClaimSetConverter.withDefaults(emptyMap())
+        return NimbusJwtDecoder.withPublicKey(key.toRSAPublicKey()).signatureAlgorithm(SignatureAlgorithm.RS256).build().apply {
+            setClaimSetConverter { raw ->
+                val converted = LinkedHashMap(defaults.convert(raw))
+                // MappedJwtClaimSetConverter synthesizes iat = exp - 1s when absent; drop it so missing iat fails closed.
+                if (raw["iat"] == null) converted.remove("iat")
+                converted
+            }
             setJwtValidator(
                 DelegatingOAuth2TokenValidator(
                     JwtValidators.createDefaultWithIssuer(policy.issuer.toString()),
@@ -301,6 +309,7 @@ class OAuthConfiguration(
                 ),
             )
         }
+    }
 
     // AUTH_INTERFACE.md §4.1–4.2: enforce kid match, mandatory exp/iat (<= 60s skew), and mandatory jti.
     private fun accessTokenContractValidator(expectedKid: String): OAuth2TokenValidator<Jwt> =

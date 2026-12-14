@@ -30,6 +30,18 @@ alter table account
         )
     );
 
+create function prevent_account_type_change() returns trigger language plpgsql as $$
+begin
+    if new.account_type <> old.account_type then
+        raise exception 'account_type is immutable' using errcode = '23514';
+    end if;
+    return new;
+end;
+$$;
+
+create trigger account_type_immutable before update of account_type on account
+    for each row execute function prevent_account_type_change();
+
 create function enforce_human_mfa_recovery_code() returns trigger language plpgsql as $$
 begin
     if not exists (

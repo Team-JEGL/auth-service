@@ -1260,7 +1260,14 @@ class Phase04Test {
             listOf(
                 signTestJwt(base.build(), kid = "wrong-kid"),
                 signTestJwt(JWTClaimsSet.Builder(base.build()).expirationTime(null).build()),
-                signTestJwt(JWTClaimsSet.Builder(base.build()).issueTime(null).build()),
+                // Short exp (45s < 60s skew) pins that missing raw iat is rejected rather than synthesized as exp - 1s.
+                signTestJwt(
+                    JWTClaimsSet
+                        .Builder(base.build())
+                        .issueTime(null)
+                        .expirationTime(Date.from(now.plusSeconds(45)))
+                        .build(),
+                ),
                 signTestJwt(JWTClaimsSet.Builder(base.build()).issueTime(Date.from(now.plusSeconds(120))).build()),
                 signTestJwt(JWTClaimsSet.Builder(base.build()).jwtID(null).build()),
             )
@@ -1379,7 +1386,7 @@ class Phase04Test {
         val aiUuid = UUID.fromString(json.readTree(created.contentAsString).get("accountId").asText())
         assertThat(countByAccount("verification_email_outbox", aiUuid)).isZero()
         assertThat(countByAccount("activation_outbox", aiUuid)).isZero()
-        assertV9ConstraintsRejectInvalidStates(aiUuid)
+        assertV9ConstraintsRejectInvalidStates(aiUuid, accountId(createSessionAccount()))
     }
 
     private fun countByAccount(
@@ -1392,7 +1399,10 @@ class Phase04Test {
             .query(Int::class.java)
             .single()
 
-    private fun assertV9ConstraintsRejectInvalidStates(aiUuid: UUID) {
+    private fun assertV9ConstraintsRejectInvalidStates(
+        aiUuid: UUID,
+        humanUuid: UUID,
+    ) {
         val invalidStatements =
             listOf(
                 """
@@ -1405,6 +1415,14 @@ class Phase04Test {
                 "update account set mfa_failures = 1 where id = '$aiUuid'",
                 "update account set failures = 1 where id = '$aiUuid'",
                 "insert into mfa_recovery_code (account_id, digest) values ('$aiUuid', '${"a".repeat(64)}')",
+                """
+                update account
+                set account_type = 'AI_AGENT', email = null, password_hash = null, administrator = false,
+                    mfa_secret = null, mfa_last_step = null, mfa_recovery_required = false, mfa_failures = 0,
+                    mfa_locked_until = null, failures = 0, locked_until = null, verification_digest = null,
+                    verification_expires = null, provisioning_key = 'converted-${UUID.randomUUID()}'
+                where id = '$humanUuid'
+                """.trimIndent(),
                 "insert into account (id, account_type, provisioning_key, activated_at) " +
                     "values ('${UUID.randomUUID()}', 'HUMAN', null, current_timestamp)",
             )
