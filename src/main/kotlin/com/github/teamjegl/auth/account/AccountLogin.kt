@@ -43,13 +43,14 @@ internal class AccountLogin(
             jdbc
                 .sql(
                     """
-                    select id, password_hash, activated_at, failures, locked_until, administrator, mfa_generation
-                    from account where email = :email for update
+                    select id, account_type, password_hash, activated_at, failures, locked_until, administrator, mfa_generation
+                    from account where email = :email and account_type = 'HUMAN' for update
                     """.trimIndent(),
                 ).param("email", email)
                 .query { row, _ ->
                     LoginRecord(
                         row.getObject("id", UUID::class.java),
+                        AccountType.valueOf(row.getString("account_type")),
                         row.getString("password_hash"),
                         row.getObject("activated_at", OffsetDateTime::class.java) != null,
                         row.getInt("failures"),
@@ -60,23 +61,25 @@ internal class AccountLogin(
                 }.optional()
                 .orElse(null)
         val now = clock.instant().atOffset(ZoneOffset.UTC)
-        val locked = account?.lockedUntil?.isAfter(now) == true
-        val hash = if (locked) dummyHash else account?.hash ?: dummyHash
-        val matches = encoder.matches(password, hash)
-        if (locked) return null
-        if (!matches || account?.active != true) {
-            if (account != null) {
-                val failures = if (account.lockedUntil == null) account.failures + 1 else 1
-                val lock = if (failures >= policy.maximumFailures) now.plus(policy.lockDuration) else null
-                updateAttempts(account.id, failures, lock)
+        val interactiveAccount =
+            account?.takeIf {
+                it.accountType == AccountType.HUMAN && it.accountType.allowsInteractiveLogin && it.hash != null
             }
+        val locked = interactiveAccount?.lockedUntil?.isAfter(now) == true
+        val hash = if (locked) dummyHash else interactiveAccount?.hash ?: dummyHash
+        val matches = encoder.matches(password, hash)
+        if (locked || interactiveAccount == null) return null
+        if (!matches || !interactiveAccount.active) {
+            val failures = if (interactiveAccount.lockedUntil == null) interactiveAccount.failures + 1 else 1
+            val lock = if (failures >= policy.maximumFailures) now.plus(policy.lockDuration) else null
+            updateAttempts(interactiveAccount.id, failures, lock)
             return null
         }
-        updateAttempts(account.id, 0, null)
-        return if (account.administrator) {
-            LoginResult.Challenge(mfa.begin(account.id, account.generation))
+        updateAttempts(interactiveAccount.id, 0, null)
+        return if (interactiveAccount.administrator) {
+            LoginResult.Challenge(mfa.begin(interactiveAccount.id, interactiveAccount.generation))
         } else {
-            LoginResult.Complete(LoginDetails.open(jdbc, account.id, now.toInstant()))
+            LoginResult.Complete(LoginDetails.open(jdbc, interactiveAccount.id, now.toInstant()))
         }
     }
 
@@ -98,7 +101,8 @@ internal class AccountLogin(
 
     private data class LoginRecord(
         val id: UUID,
-        val hash: String,
+        val accountType: AccountType,
+        val hash: String?,
         val active: Boolean,
         val failures: Int,
         val lockedUntil: OffsetDateTime?,
