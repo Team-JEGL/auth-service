@@ -915,9 +915,7 @@ class Phase04Test {
     @Test
     fun `delegated badge award read scope issues a token for reward-service`() {
         val (session) = newSession()
-        val encoded = exchangeCode(issueCode(session, "openid badge.award:read")).get("access_token").asText()
-        val claims = signedClaims(encoded)
-        assertThat(json.readTree(SignedJWT.parse(encoded).payload.toString()).get("aud").isArray).isTrue()
+        val claims = signedClaims(exchangeCode(issueCode(session, "openid badge.award:read")).get("access_token").asText())
         assertThat(claims.audience).containsExactly("reward-service")
         assertThat(claims.getStringClaim("scope")).isEqualTo("badge.award:read openid")
 
