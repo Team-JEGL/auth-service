@@ -913,6 +913,31 @@ class Phase04Test {
     }
 
     @Test
+    fun `delegated badge award read scope issues a token for reward-service`() {
+        val (session) = newSession()
+        val claims = signedClaims(exchangeCode(issueCode(session, "openid badge.award:read")).get("access_token").asText())
+        assertThat(claims.audience).containsExactly("reward-service")
+        assertThat(claims.getStringClaim("scope")).isEqualTo("badge.award:read openid")
+
+        val badgeOnly = signedClaims(exchangeCode(issueCode(session, "badge.award:read")).get("access_token").asText())
+        assertThat(badgeOnly.audience).containsExactly("reward-service")
+        assertThat(badgeOnly.getStringClaim("scope")).isEqualTo("badge.award:read")
+
+        val clientCredentialsCallers =
+            listOf(
+                "web-bff" to clientKey,
+                "svc-auth-service" to serviceClientKey,
+                "svc-ai-agent" to aiAgentClientKey,
+                "svc-ai-gateway" to aiGatewayClientKey,
+            )
+        for ((clientId, key) in clientCredentialsCallers) {
+            val rejected = tokenRequest("client_credentials", mapOf("scope" to "badge.award:read"), clientId, key)
+            assertThat(rejected.first).isEqualTo(400)
+            assertThat(json.readTree(rejected.second).get("error").asText()).isEqualTo("invalid_scope")
+        }
+    }
+
+    @Test
     fun `held social scopes are not issued to the BFF`() {
         val (session) = newSession()
         for (scope in listOf("social.group:read", "social.group:write")) {
@@ -1856,7 +1881,7 @@ class Phase04Test {
                 // Unreachable on purpose: notifications stay in the outbox so the tests can observe them.
                 "auth.oauth.clients[0].back-channel-logout-uri" to "https://127.0.0.1:1/backchannel-logout",
                 "auth.oauth.clients[0].user-scopes" to
-                    "openid,auth.account:read,auth.session:manage,user.profile:read," +
+                    "openid,auth.account:read,auth.session:manage,user.profile:read,badge.award:read," +
                     "social.relationship:read,social.relationship:write,content.catalog:read,content.catalog:write," +
                     "content.review:manage,content.category:manage," +
                     "challenge:manage,badge:manage,ai.agent:admin,ai.kill-switch:approve,ai.kill-switch:release",
