@@ -33,7 +33,7 @@ class AdministratorScopes(
     private fun currentAdministrator(accountId: String): Boolean {
         val id = runCatching { UUID.fromString(accountId) }.getOrNull() ?: return false
         return jdbc
-            .sql("select administrator from account where id = :id")
+            .sql("select administrator from account where id = :id and account_type = 'HUMAN'")
             .param("id", id)
             .query(Boolean::class.javaObjectType)
             .optional()

@@ -82,6 +82,22 @@ class AuthorizationPersistence {
                     .orElseThrow { OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT) }
             }
 
+            private fun lockActiveHumanOpLogin(opLoginId: java.util.UUID) {
+                val active =
+                    jdbc
+                        .sql(
+                            """
+                            select not login.revoked and account.account_type = 'HUMAN'
+                            from op_login login join account on account.id = login.account_id
+                            where login.id = :id for update of login
+                            """.trimIndent(),
+                        ).param("id", opLoginId)
+                        .query(Boolean::class.javaObjectType)
+                        .optional()
+                        .orElse(false)
+                if (!active) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT)
+            }
+
             override fun save(requested: OAuth2Authorization) {
                 transaction.executeWithoutResult {
                     val authorization = withoutIneligibleAdministratorScopes(requested)
@@ -96,16 +112,7 @@ class AuthorizationPersistence {
                         } else {
                             null
                         }
-                    if (opLoginId != null) {
-                        val active =
-                            jdbc
-                                .sql("select not revoked from op_login where id = :id for update")
-                                .param("id", opLoginId)
-                                .query(Boolean::class.javaObjectType)
-                                .optional()
-                                .orElse(false)
-                        if (!active) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_GRANT)
-                    }
+                    if (opLoginId != null) lockActiveHumanOpLogin(opLoginId)
                     if (authorization.accessToken != null &&
                         authorization.authorizationGrantType == AuthorizationGrantType.AUTHORIZATION_CODE
                     ) {
