@@ -22,13 +22,18 @@ import org.springframework.security.config.Customizer.withDefaults
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
+import org.springframework.security.oauth2.core.OAuth2Error
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes
+import org.springframework.security.oauth2.core.OAuth2TokenValidator
+import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult
 import org.springframework.security.oauth2.core.oidc.endpoint.OidcParameterNames
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm
 import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.security.oauth2.jwt.JwtDecoder
 import org.springframework.security.oauth2.jwt.JwtValidators
+import org.springframework.security.oauth2.jwt.MappedJwtClaimSetConverter
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationProvider
@@ -180,6 +185,12 @@ class OAuthConfiguration(
                     }.requestMatchers(HttpMethod.DELETE, "/api/v1/sessions", "/api/v1/sessions/{sessionId}")
                     .access { principal, _ ->
                         AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canManageSessions(sessions))
+                    }.requestMatchers(HttpMethod.POST, "/api/v1/internal/ai-accounts")
+                    .access { principal, _ ->
+                        AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canProvisionAiAccounts())
+                    }.requestMatchers(HttpMethod.GET, "/api/v1/internal/ai-accounts/{accountId}")
+                    .access { principal, _ ->
+                        AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canProvisionAiAccounts())
                     }.anyRequest()
                     .denyAll()
             }.csrf { it.disable() }
@@ -224,7 +235,7 @@ class OAuthConfiguration(
     private fun registeredClient(client: OAuthPolicy.Client): RegisteredClient {
         require(client.jwksUri.isAbsolute)
         require(client.userScopes.all { it in delegatedAudiences || it in oidcScopes })
-        require(client.redirectUri != null || client.userScopes.none(AdministratorScopes.audiences::containsKey))
+        require(client.redirectUri != null || client.userScopes.isEmpty())
         require(client.serviceScopes.all { it in serviceScopes[client.id].orEmpty() })
         require(client.redirectUri == null || client.id == "web-bff")
         require(client.redirectUri == null || client.userScopes.any { it in userAudiences })
@@ -282,9 +293,39 @@ class OAuthConfiguration(
     fun jwkSource(key: RSAKey): JWKSource<SecurityContext> = ImmutableJWKSet(JWKSet(key))
 
     @Bean
-    fun jwtDecoder(key: RSAKey): JwtDecoder =
-        NimbusJwtDecoder.withPublicKey(key.toRSAPublicKey()).signatureAlgorithm(SignatureAlgorithm.RS256).build().apply {
-            setJwtValidator(JwtValidators.createDefaultWithIssuer(policy.issuer.toString()))
+    fun jwtDecoder(key: RSAKey): JwtDecoder {
+        val defaults = MappedJwtClaimSetConverter.withDefaults(emptyMap())
+        return NimbusJwtDecoder.withPublicKey(key.toRSAPublicKey()).signatureAlgorithm(SignatureAlgorithm.RS256).build().apply {
+            setClaimSetConverter { raw ->
+                val converted = LinkedHashMap(defaults.convert(raw))
+                // MappedJwtClaimSetConverter synthesizes iat = exp - 1s when absent; drop it so missing iat fails closed.
+                if (raw["iat"] == null) converted.remove("iat")
+                converted
+            }
+            setJwtValidator(
+                DelegatingOAuth2TokenValidator(
+                    JwtValidators.createDefaultWithIssuer(policy.issuer.toString()),
+                    accessTokenContractValidator(key.keyID),
+                ),
+            )
+        }
+    }
+
+    // AUTH_INTERFACE.md §4.1–4.2: enforce kid match, mandatory exp/iat (<= 60s skew), and mandatory jti.
+    private fun accessTokenContractValidator(expectedKid: String): OAuth2TokenValidator<Jwt> =
+        OAuth2TokenValidator { jwt ->
+            val maxIssuedAt = Instant.now().plus(MAX_CLOCK_SKEW)
+            val valid =
+                jwt.headers["kid"] == expectedKid &&
+                    jwt.expiresAt != null &&
+                    jwt.issuedAt != null &&
+                    !requireNotNull(jwt.issuedAt).isAfter(maxIssuedAt) &&
+                    !jwt.id.isNullOrBlank()
+            if (valid) {
+                OAuth2TokenValidatorResult.success()
+            } else {
+                OAuth2TokenValidatorResult.failure(OAuth2Error("invalid_token", "The access token is invalid", null))
+            }
         }
 
     @Bean
@@ -361,6 +402,7 @@ class OAuthConfiguration(
         }
 
     companion object {
+        private val MAX_CLOCK_SKEW: Duration = Duration.ofSeconds(60)
         private val oidcScopes = setOf("openid", "profile", "email", "offline_access")
         private val userAudiences =
             mapOf(
@@ -374,9 +416,9 @@ class OAuthConfiguration(
                 "badge.award:read" to "badge-service",
                 "notification:read" to "notification-service",
                 "notification:write" to "notification-service",
-                // E1 (contracts/common-platform/e1-v0.1.0/auth-service/scopes.yaml): only the scopes the resource
-                // servers enforce today. social.group:* and social.membership:read are held. The content admin scopes
-                // are in AdministratorScopes (D-B16: ADMIN role and MFA).
+                // E1 (contracts/common-platform/e1-v0.1.0/auth-service/scopes.yaml): social.group:* and
+                // social.membership:read are held. Administrator scopes (D-B16 content/challenge/badge and
+                // D-V41-28 AI admin/kill-switch) are in AdministratorScopes (ADMIN role and MFA).
                 "social.relationship:read" to "social-service",
                 "social.relationship:write" to "social-service",
                 "content.catalog:read" to "content-service",
@@ -388,6 +430,12 @@ class OAuthConfiguration(
                 "web-bff" to mapOf("auth.account:register" to "auth-service"),
                 "svc-auth-service" to mapOf("notification.email:send" to "notification-service"),
                 "svc-notification-service" to mapOf("auth.account.contact:read" to "auth-service"),
+                "svc-ai-agent" to
+                    mapOf(
+                        "auth.ai-account:provision" to "auth-service",
+                        "ai.inference:invoke" to "ai-gateway",
+                    ),
+                "svc-ai-gateway" to mapOf("ai.task:read" to "ai-agent-service"),
             )
     }
 }

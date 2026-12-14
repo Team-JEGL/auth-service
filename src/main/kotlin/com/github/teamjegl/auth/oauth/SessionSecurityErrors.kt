@@ -28,9 +28,13 @@ class SessionSecurityErrors(
     AccessDeniedHandler {
     private val bearerEntryPoint = BearerTokenAuthenticationEntryPoint()
     private val bearerDeniedHandler = BearerTokenAccessDeniedHandler()
-    private val matchers =
+    private val sessionMatchers =
         PathPatternRequestMatcher.withDefaults().let {
             listOf(it.matcher("/api/v1/sessions"), it.matcher("/api/v1/sessions/{sessionId}"))
+        }
+    private val aiAccountMatchers =
+        PathPatternRequestMatcher.withDefaults().let {
+            listOf(it.matcher("/api/v1/internal/ai-accounts"), it.matcher("/api/v1/internal/ai-accounts/{accountId}"))
         }
 
     override fun commence(
@@ -39,7 +43,7 @@ class SessionSecurityErrors(
         exception: AuthenticationException,
     ) {
         val safeException =
-            if (isSessionRequest(request) && (exception as? OAuth2AuthenticationException)?.error?.errorCode == "invalid_token") {
+            if (requiredScope(request) != null && (exception as? OAuth2AuthenticationException)?.error?.errorCode == "invalid_token") {
                 InvalidBearerTokenException("The access token is invalid")
             } else {
                 exception
@@ -53,19 +57,20 @@ class SessionSecurityErrors(
         response: HttpServletResponse,
         exception: AccessDeniedException,
     ) {
-        if (!isSessionRequest(request)) {
+        val scope = requiredScope(request)
+        if (scope == null) {
             bearerDeniedHandler.handle(request, response, exception)
             return
         }
         val token = (SecurityContextHolder.getContext().authentication as? JwtAuthenticationToken)?.token
         when {
-            token != null && !token.hasSessionAudience() -> {
+            token != null && !token.hasAuthServiceAudience() -> {
                 commence(request, response, InvalidBearerTokenException("The access token is invalid"))
             }
 
-            token != null && !token.hasSessionScope() -> {
+            token != null && !token.hasScope(scope) -> {
                 response.status = HttpStatus.FORBIDDEN.value()
-                response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\", scope=\"$SESSION_SCOPE\"")
+                response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\", scope=\"$scope\"")
                 write(request, response, HttpStatus.FORBIDDEN, "AUTH_INSUFFICIENT_SCOPE")
             }
 
@@ -83,7 +88,7 @@ class SessionSecurityErrors(
         status: HttpStatus,
         code: String,
     ) {
-        if (!isSessionRequest(request)) return
+        if (requiredScope(request) == null) return
         response.contentType = MediaType.APPLICATION_PROBLEM_JSON_VALUE
         json.writeValue(
             response.outputStream,
@@ -98,24 +103,40 @@ class SessionSecurityErrors(
         )
     }
 
-    private fun isSessionRequest(request: HttpServletRequest): Boolean = matchers.any { it.matches(request) }
+    private fun requiredScope(request: HttpServletRequest): String? =
+        when {
+            sessionMatchers.any { it.matches(request) } -> SESSION_SCOPE
+            aiAccountMatchers.any { it.matches(request) } -> AI_ACCOUNT_PROVISION_SCOPE
+            else -> null
+        }
 }
 
 private const val SESSION_SCOPE = "auth.session:manage"
+private const val AI_ACCOUNT_PROVISION_SCOPE = "auth.ai-account:provision"
+private const val AI_AGENT_CLIENT_ID = "svc-ai-agent"
 
 internal fun Jwt?.canManageSessions(sessions: LoginSessions): Boolean {
     this ?: return false
-    if (!hasSessionAudience() || !hasSessionScope() || !isSessionUser()) return false
+    if (!hasAuthServiceAudience() || !hasScope(SESSION_SCOPE) || !isSessionUser()) return false
     if (!sessions.isActive(requireNotNull(subject), requireNotNull(getClaimAsString("sid")))) {
         throw InvalidBearerTokenException("The session is inactive")
     }
     return true
 }
 
-private fun Jwt.hasSessionAudience(): Boolean = "auth-service" in audience.orEmpty()
+internal fun Jwt?.canProvisionAiAccounts(): Boolean =
+    this != null &&
+        hasAuthServiceAudience() &&
+        hasScope(AI_ACCOUNT_PROVISION_SCOPE) &&
+        subject == AI_AGENT_CLIENT_ID &&
+        getClaimAsString("client_id") == AI_AGENT_CLIENT_ID &&
+        !hasClaim("roles") &&
+        !hasClaim("sid")
+
+private fun Jwt.hasAuthServiceAudience(): Boolean = "auth-service" in audience.orEmpty()
 
 private fun Jwt.isSessionUser(): Boolean =
     !subject.isNullOrBlank() && subject != getClaimAsString("client_id") && hasClaim("roles") &&
         !getClaimAsString("sid").isNullOrBlank()
 
-private fun Jwt.hasSessionScope(): Boolean = SESSION_SCOPE in getClaimAsString("scope").orEmpty().split(' ')
+private fun Jwt.hasScope(scope: String): Boolean = scope in getClaimAsString("scope").orEmpty().split(' ')

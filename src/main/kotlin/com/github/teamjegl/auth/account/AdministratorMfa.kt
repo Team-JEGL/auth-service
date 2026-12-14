@@ -219,7 +219,8 @@ internal class AdministratorMfa(
             .sql(
                 """
                 select mfa_secret, mfa_last_step, mfa_recovery_required, mfa_failures, mfa_locked_until from account
-                where id = :account and activated_at is not null and administrator and mfa_generation = :generation
+                where id = :account and account_type = 'HUMAN'
+                    and activated_at is not null and administrator and mfa_generation = :generation
                 $locking
                 """.trimIndent(),
             ).param("account", challenge.account)

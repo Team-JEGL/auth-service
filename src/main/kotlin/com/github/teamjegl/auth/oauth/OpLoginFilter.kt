@@ -33,7 +33,7 @@ internal class OpLoginFilter(
                     jdbc
                         .sql(
                             """
-                            select not login.revoked and account.administrator = :mfa
+                            select not login.revoked and account.account_type = 'HUMAN' and account.administrator = :mfa
                             from op_login login join account on account.id = login.account_id
                             where login.id = :id and account.id = :account
                             """.trimIndent(),
