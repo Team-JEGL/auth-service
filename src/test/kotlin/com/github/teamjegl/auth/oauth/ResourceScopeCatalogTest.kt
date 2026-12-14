@@ -52,7 +52,7 @@ class ResourceScopeCatalogTest {
                 "content.review:manage" to "content-service",
                 "content.category:manage" to "content-service",
                 "challenge:manage" to "challenge-service",
-                "badge:manage" to "badge-service",
+                "badge:manage" to "reward-service",
                 "ai.agent:admin" to "ai-agent-service",
                 "ai.kill-switch:approve" to "ai-agent-service",
                 "ai.kill-switch:release" to "ai-agent-service",

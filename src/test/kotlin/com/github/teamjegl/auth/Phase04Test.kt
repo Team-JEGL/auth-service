@@ -1170,9 +1170,13 @@ class Phase04Test {
         assertThat(response.get("scope").asText().split(' '))
             .containsExactlyInAnyOrderElementsOf(setOf("openid", "user.profile:read") + P1_ADMIN_SCOPE_SET)
         val claims = signedClaims(response.get("access_token").asText())
-        assertThat(claims.audience).containsExactly("ai-agent-service", "badge-service", "challenge-service", "user-service")
+        assertThat(claims.audience).containsExactly("ai-agent-service", "challenge-service", "reward-service", "user-service")
         assertThat(claims.getStringListClaim("roles")).contains("ADMIN")
         assertThat(claims.getStringListClaim("amr")).containsExactly("pwd", "otp", "mfa")
+
+        val badgeManage = signedClaims(exchangeCode(issueCode(session, "badge:manage")).get("access_token").asText())
+        assertThat(badgeManage.audience).containsExactly("reward-service")
+        assertThat(badgeManage.getStringClaim("scope")).isEqualTo("badge:manage")
 
         val killSwitch =
             signedClaims(
