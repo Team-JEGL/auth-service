@@ -86,7 +86,15 @@ class ResourceScopeCatalogTest {
         assertThat(registered.authorizationGrantTypes).containsExactly(AuthorizationGrantType.CLIENT_CREDENTIALS)
         assertThat(registered.redirectUris).isEmpty()
 
-        for (forbidden in setOf("ai.task:read", "auth.account:register", "notification.email:send", "auth.account.contact:read")) {
+        val forbiddenScopes =
+            setOf(
+                "ai.task:read",
+                "auth.account:register",
+                "notification.email:send",
+                "auth.account.contact:read",
+                "user.ai-profile:read",
+            )
+        for (forbidden in forbiddenScopes) {
             assertThatIllegalArgumentException().isThrownBy {
                 register(service("svc-ai-agent", AI_AGENT_SCOPES + forbidden))
             }
@@ -177,7 +185,7 @@ class ResourceScopeCatalogTest {
         /** Defined in the E1 contract but awaiting a decision; social.group:* and social.membership:read stay held. */
         val HELD = setOf("social.group:read", "social.group:write", "social.membership:read")
 
-        val AI_AGENT_SCOPES = setOf("auth.ai-account:provision", "ai.inference:invoke")
+        val AI_AGENT_SCOPES = setOf("auth.ai-account:provision", "ai.inference:invoke", "user.ai-profile:write")
         val AI_GATEWAY_SCOPES = setOf("ai.task:read")
     }
 }

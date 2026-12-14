@@ -434,6 +434,7 @@ class OAuthConfiguration(
                     mapOf(
                         "auth.ai-account:provision" to "auth-service",
                         "ai.inference:invoke" to "ai-gateway",
+                        "user.ai-profile:write" to "user-service",
                     ),
                 "svc-ai-gateway" to mapOf("ai.task:read" to "ai-agent-service"),
             )
