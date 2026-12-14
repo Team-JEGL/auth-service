@@ -33,6 +33,23 @@ class ResourceScopeCatalogTest {
     }
 
     @Test
+    fun `badge award read is a delegated scope targeting reward-service`() {
+        val registered = register(bff(userScopes = setOf("openid", "badge.award:read"))).findByClientId("web-bff")
+        assertThat(requireNotNull(registered).scopes).contains("badge.award:read")
+        assertThat(OAuthConfiguration.userAudiences["badge.award:read"]).isEqualTo("reward-service")
+        assertThat(OAuthConfiguration.userAudiences.values).doesNotContain("badge-service")
+
+        assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf("badge.award:read"))) }
+        assertThatIllegalArgumentException().isThrownBy { register(service("svc-auth-service", setOf("badge.award:read"))) }
+        assertThatIllegalArgumentException().isThrownBy { register(service("svc-notification-service", setOf("badge.award:read"))) }
+        assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-agent", setOf("badge.award:read"))) }
+        assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-gateway", setOf("badge.award:read"))) }
+        assertThatIllegalArgumentException().isThrownBy {
+            register(service("svc-auth-service", setOf("notification.email:send")).copy(userScopes = setOf("badge.award:read")))
+        }
+    }
+
+    @Test
     fun `held social scopes cannot be registered for any client`() {
         for (scope in HELD) {
             assertThatIllegalArgumentException().isThrownBy { register(bff(userScopes = setOf("openid", scope))) }

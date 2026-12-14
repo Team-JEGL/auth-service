@@ -404,7 +404,7 @@ class OAuthConfiguration(
     companion object {
         private val MAX_CLOCK_SKEW: Duration = Duration.ofSeconds(60)
         private val oidcScopes = setOf("openid", "profile", "email", "offline_access")
-        private val userAudiences =
+        internal val userAudiences =
             mapOf(
                 "auth.account:read" to "auth-service",
                 "auth.session:manage" to "auth-service",
@@ -413,7 +413,7 @@ class OAuthConfiguration(
                 "challenge.participation:read" to "challenge-service",
                 "challenge.participation:write" to "challenge-service",
                 "reward:read" to "reward-service",
-                "badge.award:read" to "badge-service",
+                "badge.award:read" to "reward-service",
                 "notification:read" to "notification-service",
                 "notification:write" to "notification-service",
                 // E1 (contracts/common-platform/e1-v0.1.0/auth-service/scopes.yaml): social.group:* and
