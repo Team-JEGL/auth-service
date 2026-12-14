@@ -180,6 +180,12 @@ class OAuthConfiguration(
                     }.requestMatchers(HttpMethod.DELETE, "/api/v1/sessions", "/api/v1/sessions/{sessionId}")
                     .access { principal, _ ->
                         AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canManageSessions(sessions))
+                    }.requestMatchers(HttpMethod.POST, "/api/v1/internal/ai-accounts")
+                    .access { principal, _ ->
+                        AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canProvisionAiAccounts())
+                    }.requestMatchers(HttpMethod.GET, "/api/v1/internal/ai-accounts/{accountId}")
+                    .access { principal, _ ->
+                        AuthorizationDecision((principal.get() as? JwtAuthenticationToken)?.token.canProvisionAiAccounts())
                     }.anyRequest()
                     .denyAll()
             }.csrf { it.disable() }
@@ -224,7 +230,7 @@ class OAuthConfiguration(
     private fun registeredClient(client: OAuthPolicy.Client): RegisteredClient {
         require(client.jwksUri.isAbsolute)
         require(client.userScopes.all { it in delegatedAudiences || it in oidcScopes })
-        require(client.redirectUri != null || client.userScopes.none(AdministratorScopes.audiences::containsKey))
+        require(client.redirectUri != null || client.userScopes.isEmpty())
         require(client.serviceScopes.all { it in serviceScopes[client.id].orEmpty() })
         require(client.redirectUri == null || client.id == "web-bff")
         require(client.redirectUri == null || client.userScopes.any { it in userAudiences })
@@ -374,9 +380,9 @@ class OAuthConfiguration(
                 "badge.award:read" to "badge-service",
                 "notification:read" to "notification-service",
                 "notification:write" to "notification-service",
-                // E1 (contracts/common-platform/e1-v0.1.0/auth-service/scopes.yaml): only the scopes the resource
-                // servers enforce today. social.group:* and social.membership:read are held. The content admin scopes
-                // are in AdministratorScopes (D-B16: ADMIN role and MFA).
+                // E1 (contracts/common-platform/e1-v0.1.0/auth-service/scopes.yaml): social.group:* and
+                // social.membership:read are held. Administrator scopes (D-B16 content/challenge/badge and
+                // D-V41-28 AI admin/kill-switch) are in AdministratorScopes (ADMIN role and MFA).
                 "social.relationship:read" to "social-service",
                 "social.relationship:write" to "social-service",
                 "content.catalog:read" to "content-service",
@@ -388,6 +394,12 @@ class OAuthConfiguration(
                 "web-bff" to mapOf("auth.account:register" to "auth-service"),
                 "svc-auth-service" to mapOf("notification.email:send" to "notification-service"),
                 "svc-notification-service" to mapOf("auth.account.contact:read" to "auth-service"),
+                "svc-ai-agent" to
+                    mapOf(
+                        "auth.ai-account:provision" to "auth-service",
+                        "ai.inference:invoke" to "ai-gateway",
+                    ),
+                "svc-ai-gateway" to mapOf("ai.task:read" to "ai-agent-service"),
             )
     }
 }

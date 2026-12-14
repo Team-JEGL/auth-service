@@ -3,10 +3,11 @@ package com.github.teamjegl.auth.oauth
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import org.junit.jupiter.api.Test
+import org.springframework.security.oauth2.core.AuthorizationGrantType
 import java.net.URI
 import java.nio.file.Path
 
-/** Registration rules for the social-service and content-service scopes (E1 scopes.yaml). */
+/** Registration rules for delegated, administrator (D-B16 & D-V41-28), and service scopes. */
 class ResourceScopeCatalogTest {
     @Test
     fun `the BFF can be registered for the delegated social and content scopes`() {
@@ -26,22 +27,37 @@ class ResourceScopeCatalogTest {
             assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-auth-service", setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-notification-service", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-agent", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-gateway", setOf(scope))) }
         }
     }
 
     @Test
-    fun `held social and content scopes cannot be registered for any client`() {
+    fun `held social scopes cannot be registered for any client`() {
         for (scope in HELD) {
             assertThatIllegalArgumentException().isThrownBy { register(bff(userScopes = setOf("openid", scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-auth-service", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-agent", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-gateway", setOf(scope))) }
         }
     }
 
     @Test
-    fun `the BFF can be registered for the administrator content scopes as delegated scopes`() {
+    fun `the BFF can be registered for the D-B16 and AI administrator scopes as delegated scopes`() {
         val registered = register(bff(userScopes = setOf("openid", "user.profile:read") + ADMIN)).findByClientId("web-bff")
         assertThat(requireNotNull(registered).scopes).containsAll(ADMIN)
+        assertThat(AdministratorScopes.audiences).containsExactlyInAnyOrderEntriesOf(
+            mapOf(
+                "content.review:manage" to "content-service",
+                "content.category:manage" to "content-service",
+                "challenge:manage" to "challenge-service",
+                "badge:manage" to "badge-service",
+                "ai.agent:admin" to "ai-agent-service",
+                "ai.kill-switch:approve" to "ai-agent-service",
+                "ai.kill-switch:release" to "ai-agent-service",
+            ),
+        )
     }
 
     @Test
@@ -49,9 +65,71 @@ class ResourceScopeCatalogTest {
         for (scope in ADMIN) {
             assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-auth-service", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-agent", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-gateway", setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy {
                 register(service("svc-auth-service", setOf("notification.email:send")).copy(userScopes = setOf(scope)))
             }
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-ai-agent", AI_AGENT_SCOPES).copy(userScopes = setOf(scope)))
+            }
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-ai-gateway", AI_GATEWAY_SCOPES).copy(userScopes = setOf(scope)))
+            }
+        }
+    }
+
+    @Test
+    fun `svc-ai-agent is registered only with its least-privilege service scopes`() {
+        val registered = requireNotNull(register(service("svc-ai-agent", AI_AGENT_SCOPES)).findByClientId("svc-ai-agent"))
+        assertThat(registered.scopes).containsExactlyInAnyOrderElementsOf(AI_AGENT_SCOPES)
+        assertThat(registered.authorizationGrantTypes).containsExactly(AuthorizationGrantType.CLIENT_CREDENTIALS)
+        assertThat(registered.redirectUris).isEmpty()
+
+        for (forbidden in setOf("ai.task:read", "auth.account:register", "notification.email:send", "auth.account.contact:read")) {
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-ai-agent", AI_AGENT_SCOPES + forbidden))
+            }
+        }
+        assertThatIllegalArgumentException().isThrownBy {
+            register(service("svc-ai-agent", AI_AGENT_SCOPES).copy(redirectUri = URI.create("https://ai.example.test/callback")))
+        }
+        for (userScope in setOf("openid", "user.profile:read", "auth.session:manage")) {
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-ai-agent", AI_AGENT_SCOPES).copy(userScopes = setOf(userScope)))
+            }
+        }
+    }
+
+    @Test
+    fun `svc-ai-gateway is registered only with its least-privilege service scope`() {
+        val registered = requireNotNull(register(service("svc-ai-gateway", AI_GATEWAY_SCOPES)).findByClientId("svc-ai-gateway"))
+        assertThat(registered.scopes).containsExactlyInAnyOrderElementsOf(AI_GATEWAY_SCOPES)
+        assertThat(registered.authorizationGrantTypes).containsExactly(AuthorizationGrantType.CLIENT_CREDENTIALS)
+        assertThat(registered.redirectUris).isEmpty()
+
+        for (forbidden in AI_AGENT_SCOPES + setOf("auth.account:register", "notification.email:send", "auth.account.contact:read")) {
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-ai-gateway", AI_GATEWAY_SCOPES + forbidden))
+            }
+        }
+        assertThatIllegalArgumentException().isThrownBy {
+            register(service("svc-ai-gateway", AI_GATEWAY_SCOPES).copy(redirectUri = URI.create("https://gw.example.test/callback")))
+        }
+        for (userScope in setOf("openid", "user.profile:read", "auth.session:manage")) {
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-ai-gateway", AI_GATEWAY_SCOPES).copy(userScopes = setOf(userScope)))
+            }
+        }
+    }
+
+    @Test
+    fun `other clients cannot register AI service scopes`() {
+        for (scope in AI_AGENT_SCOPES + AI_GATEWAY_SCOPES) {
+            assertThatIllegalArgumentException().isThrownBy { register(bff(userScopes = setOf("openid", "user.profile:read", scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-auth-service", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-notification-service", setOf(scope))) }
         }
     }
 
@@ -84,10 +162,22 @@ class ResourceScopeCatalogTest {
         val DELEGATED =
             setOf("social.relationship:read", "social.relationship:write", "content.catalog:read", "content.catalog:write")
 
-        /** E1 `kind: admin` scopes, issued only to ADMIN users who completed MFA (D-B16). */
-        val ADMIN = setOf("content.review:manage", "content.category:manage")
+        /** Administrator scopes (D-B16 & D-V41-28), issued only to ADMIN users who completed MFA. */
+        val ADMIN =
+            setOf(
+                "content.review:manage",
+                "content.category:manage",
+                "challenge:manage",
+                "badge:manage",
+                "ai.agent:admin",
+                "ai.kill-switch:approve",
+                "ai.kill-switch:release",
+            )
 
-        /** Defined in the E1 contract but awaiting a decision; see the pull request's "결정 필요" section. */
-        val HELD = setOf("social.group:read", "social.group:write", "social.membership:read", "challenge:manage", "badge:manage")
+        /** Defined in the E1 contract but awaiting a decision; social.group:* and social.membership:read stay held. */
+        val HELD = setOf("social.group:read", "social.group:write", "social.membership:read")
+
+        val AI_AGENT_SCOPES = setOf("auth.ai-account:provision", "ai.inference:invoke")
+        val AI_GATEWAY_SCOPES = setOf("ai.task:read")
     }
 }
