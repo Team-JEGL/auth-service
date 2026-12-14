@@ -938,6 +938,56 @@ class Phase04Test {
     }
 
     @Test
+    fun `only content and activity service credentials can obtain the internal relationship scope`() {
+        for ((clientId, key) in relationshipClients) {
+            serviceToken(clientId, key, INTERNAL_RELATIONSHIP_SCOPE, "social-service")
+            assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to "social.relationship:read"), clientId, key))
+        }
+
+        for ((clientId, key) in existingServiceClients) {
+            assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to INTERNAL_RELATIONSHIP_SCOPE), clientId, key))
+        }
+    }
+
+    @Test
+    fun `BFF user authorization and refresh cannot obtain the internal relationship scope`() {
+        val (session) = newSession()
+        val response = authorize(session, "openid social.relationship:read $INTERNAL_RELATIONSHIP_SCOPE")
+        val error =
+            UriComponentsBuilder
+                .fromUriString(requireNotNull(response.redirectedUrl))
+                .build()
+                .queryParams
+                .getFirst("error")
+        assertThat(error).isEqualTo("invalid_scope")
+
+        val token = exchangeCode(issueCode(session, "openid social.relationship:read"))
+        assertInvalidScope(refresh(token.get("refresh_token").asText(), INTERNAL_RELATIONSHIP_SCOPE))
+    }
+
+    @Test
+    fun `activity record scopes are issued to BFF users with the activity audience`() {
+        val (session) = newSession()
+        for (scope in listOf("activity.record:read", "activity.record:write")) {
+            val claims = signedClaims(exchangeCode(issueCode(session, "openid $scope")).get("access_token").asText())
+            assertThat(claims.audience).containsExactly("activity-service")
+            assertThat(claims.getStringClaim("scope")).isEqualTo("$scope openid")
+            assertThat(UUID.fromString(claims.subject).version()).isEqualTo(7)
+
+            for ((clientId, key) in existingServiceClients + relationshipClients) {
+                assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to scope), clientId, key))
+            }
+        }
+    }
+
+    private fun assertInvalidScope(response: Pair<Int, String>) {
+        assertThat(response.first).isEqualTo(400)
+        val body = json.readTree(response.second)
+        assertThat(body.get("error").asText()).isEqualTo("invalid_scope")
+        assertThat(body.has("access_token")).isFalse()
+    }
+
+    @Test
     fun `held social scopes are not issued to the BFF`() {
         val (session) = newSession()
         for (scope in listOf("social.group:read", "social.group:write")) {
@@ -1220,13 +1270,13 @@ class Phase04Test {
 
     @Test
     fun `AI service clients receive only their least-privilege service scopes`() {
-        val provisionToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
+        val provisionToken = serviceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
         assertThat(provisionToken).isNotBlank()
-        val inferenceToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "ai.inference:invoke", "ai-gateway")
+        val inferenceToken = serviceToken("svc-ai-agent", aiAgentClientKey, "ai.inference:invoke", "ai-gateway")
         assertThat(inferenceToken).isNotBlank()
-        val aiProfileToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "user.ai-profile:write", "user-service")
+        val aiProfileToken = serviceToken("svc-ai-agent", aiAgentClientKey, "user.ai-profile:write", "user-service")
         assertThat(aiProfileToken).isNotBlank()
-        val taskReadToken = aiServiceToken("svc-ai-gateway", aiGatewayClientKey, "ai.task:read", "ai-agent-service")
+        val taskReadToken = serviceToken("svc-ai-gateway", aiGatewayClientKey, "ai.task:read", "ai-agent-service")
         assertThat(taskReadToken).isNotBlank()
 
         val forbiddenForAiAgent =
@@ -1280,11 +1330,11 @@ class Phase04Test {
         assertSessionProblem(accountResponse(path, body, adminToken), 403, "AUTH_INSUFFICIENT_SCOPE", path)
 
         assertSessionProblem(accountResponse(path, body, serviceToken()), 403, "AUTH_INSUFFICIENT_SCOPE", path)
-        val gatewayToken = aiServiceToken("svc-ai-gateway", aiGatewayClientKey, "ai.task:read", "ai-agent-service")
+        val gatewayToken = serviceToken("svc-ai-gateway", aiGatewayClientKey, "ai.task:read", "ai-agent-service")
         assertSessionProblem(accountResponse(path, body, gatewayToken), 401, "AUTH_UNAUTHENTICATED", path)
-        val inferenceOnlyToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "ai.inference:invoke", "ai-gateway")
+        val inferenceOnlyToken = serviceToken("svc-ai-agent", aiAgentClientKey, "ai.inference:invoke", "ai-gateway")
         assertSessionProblem(accountResponse(path, body, inferenceOnlyToken), 401, "AUTH_UNAUTHENTICATED", path)
-        val aiProfileOnlyToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "user.ai-profile:write", "user-service")
+        val aiProfileOnlyToken = serviceToken("svc-ai-agent", aiAgentClientKey, "user.ai-profile:write", "user-service")
         assertSessionProblem(accountResponse(path, body, aiProfileOnlyToken), 401, "AUTH_UNAUTHENTICATED", path)
     }
 
@@ -1335,7 +1385,7 @@ class Phase04Test {
     @Test
     fun `AI account provisioning is idempotent under replay and concurrency and hides human accounts`() {
         val humanId = accountId(createSessionAccount())
-        val provisionToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
+        val provisionToken = serviceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
         val key = "agent-cfg-${UUID.randomUUID()}"
         val body = """{"provisioningKey":"$key"}"""
 
@@ -1427,7 +1477,7 @@ class Phase04Test {
             jdbc.sql("drop schema if exists $upgradeSchema cascade").update()
         }
 
-        val provisionToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
+        val provisionToken = serviceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
         val created =
             accountResponse("/api/v1/internal/ai-accounts", """{"provisioningKey":"agent-v9-${UUID.randomUUID()}"}""", provisionToken)
         assertThat(created.status).isEqualTo(201)
@@ -1481,7 +1531,7 @@ class Phase04Test {
 
     @Test
     fun `AI_AGENT accounts are blocked from interactive login, OAuth authorization, admin scopes, password reset and social login paths`() {
-        val provisionToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
+        val provisionToken = serviceToken("svc-ai-agent", aiAgentClientKey, "auth.ai-account:provision", "auth-service")
         val key = "agent-login-block-${UUID.randomUUID()}"
         val created = accountResponse("/api/v1/internal/ai-accounts", """{"provisioningKey":"$key"}""", provisionToken)
         assertThat(created.status).isEqualTo(201)
@@ -1569,7 +1619,7 @@ class Phase04Test {
         }
     }
 
-    private fun aiServiceToken(
+    private fun serviceToken(
         clientId: String,
         key: com.nimbusds.jose.jwk.RSAKey,
         scope: String,
@@ -1787,6 +1837,16 @@ class Phase04Test {
         private val serviceClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-auth-service").generate()
         private val aiAgentClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-ai-agent").generate()
         private val aiGatewayClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-ai-gateway").generate()
+        private const val INTERNAL_RELATIONSHIP_SCOPE = "social.relationship.internal:read"
+        private val existingServiceClients =
+            mapOf(
+                "web-bff" to clientKey,
+                "svc-auth-service" to serviceClientKey,
+                "svc-ai-agent" to aiAgentClientKey,
+                "svc-ai-gateway" to aiGatewayClientKey,
+            )
+        private val relationshipClients =
+            listOf("svc-content", "svc-activity").associateWith { RSAKeyGenerator(2048).keyID("phase04-$it").generate() }
         private val serviceKeyFile =
             Files.createTempFile("auth-svc-", ".jwk").apply { Files.writeString(this, serviceClientKey.toJSONString()) }
         private val serverPort = java.net.ServerSocket(0).use { it.localPort }
@@ -1836,7 +1896,8 @@ class Phase04Test {
                 createContext("/jwks") { exchange ->
                     exchange.use {
                         val keys =
-                            listOf(clientKey, serviceClientKey, aiAgentClientKey, aiGatewayClientKey)
+                            (existingServiceClients + relationshipClients)
+                                .values
                                 .joinToString(",") { key -> key.toPublicJWK().toJSONString() }
                         val body = """{"keys":[$keys]}""".toByteArray()
                         it.responseHeaders.add("Content-Type", "application/json")
@@ -1883,7 +1944,7 @@ class Phase04Test {
                 "auth.oauth.clients[0].user-scopes" to
                     "openid,auth.account:read,auth.session:manage,user.profile:read,badge.award:read," +
                     "social.relationship:read,social.relationship:write,content.catalog:read,content.catalog:write," +
-                    "content.review:manage,content.category:manage," +
+                    "activity.record:read,activity.record:write,content.review:manage,content.category:manage," +
                     "challenge:manage,badge:manage,ai.agent:admin,ai.kill-switch:approve,ai.kill-switch:release",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.oauth.clients[1].id" to "svc-auth-service",
@@ -1907,6 +1968,12 @@ class Phase04Test {
                 "auth.account.notification-timeout" to "2s",
                 "auth.account.verification-outbox-key" to Base64.getEncoder().encodeToString(SecureRandom().generateSeed(32)),
             ).forEach { (name, value) -> registry.add(name) { value } }
+            relationshipClients.keys.forEachIndexed { index, clientId ->
+                val prefix = "auth.oauth.clients[${index + 4}]"
+                registry.add("$prefix.id") { clientId }
+                registry.add("$prefix.jwks-uri") { "http://127.0.0.1:${stub.address.port}/jwks" }
+                registry.add("$prefix.service-scopes") { INTERNAL_RELATIONSHIP_SCOPE }
+            }
         }
 
         @JvmStatic

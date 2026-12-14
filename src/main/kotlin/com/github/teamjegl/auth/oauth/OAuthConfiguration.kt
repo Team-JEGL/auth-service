@@ -423,6 +423,8 @@ class OAuthConfiguration(
                 "social.relationship:write" to "social-service",
                 "content.catalog:read" to "content-service",
                 "content.catalog:write" to "content-service",
+                "activity.record:read" to "activity-service",
+                "activity.record:write" to "activity-service",
             )
         private val delegatedAudiences = userAudiences + AdministratorScopes.audiences
         private val serviceScopes =
@@ -437,6 +439,8 @@ class OAuthConfiguration(
                         "user.ai-profile:write" to "user-service",
                     ),
                 "svc-ai-gateway" to mapOf("ai.task:read" to "ai-agent-service"),
+                "svc-content" to mapOf("social.relationship.internal:read" to "social-service"),
+                "svc-activity" to mapOf("social.relationship.internal:read" to "social-service"),
             )
     }
 }

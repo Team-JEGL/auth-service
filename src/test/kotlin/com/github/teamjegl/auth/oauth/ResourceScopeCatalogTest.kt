@@ -158,6 +158,35 @@ class ResourceScopeCatalogTest {
         }
     }
 
+    @Test
+    fun `internal relationship scope registration is limited to the two service clients`() {
+        val scope = "social.relationship.internal:read"
+        for (id in listOf("svc-content", "svc-activity")) {
+            val registered = requireNotNull(register(service(id, setOf(scope))).findByClientId(id))
+            assertThat(registered.scopes).containsExactly(scope)
+            assertThat(registered.authorizationGrantTypes).containsExactly(AuthorizationGrantType.CLIENT_CREDENTIALS)
+        }
+        assertThatIllegalArgumentException().isThrownBy { register(bff(userScopes = setOf(scope))) }
+        assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
+        for (id in listOf("svc-auth-service", "svc-notification-service", "svc-ai-agent", "svc-ai-gateway", "project-b")) {
+            assertThatIllegalArgumentException().isThrownBy { register(service(id, setOf(scope))) }
+        }
+    }
+
+    @Test
+    fun `activity scopes require explicit BFF user scope configuration`() {
+        val scopes = setOf("activity.record:read", "activity.record:write")
+        val existing = requireNotNull(register(bff(serviceScopes = setOf("auth.account:register"))).findByClientId("web-bff"))
+        assertThat(existing.scopes).containsExactlyInAnyOrder("openid", "user.profile:read", "auth.account:register")
+        for (scope in scopes) {
+            assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy {
+                register(bff(userScopes = setOf(scope)).copy(id = "project-b"))
+            }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-activity", setOf(scope))) }
+        }
+    }
+
     private fun register(vararg clients: OAuthPolicy.Client) =
         OAuthConfiguration(OAuthPolicy(URI.create("https://auth.example.test"), Path.of("unused.jwk"), clients.toList()))
             .registeredClients()
