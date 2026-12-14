@@ -1199,16 +1199,33 @@ class Phase04Test {
         assertThat(provisionToken).isNotBlank()
         val inferenceToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "ai.inference:invoke", "ai-gateway")
         assertThat(inferenceToken).isNotBlank()
+        val aiProfileToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "user.ai-profile:write", "user-service")
+        assertThat(aiProfileToken).isNotBlank()
         val taskReadToken = aiServiceToken("svc-ai-gateway", aiGatewayClientKey, "ai.task:read", "ai-agent-service")
         assertThat(taskReadToken).isNotBlank()
 
-        for (forbidden in listOf("ai.task:read", "auth.account:register", "notification.email:send", "user.profile:read")) {
+        val forbiddenForAiAgent =
+            listOf("ai.task:read", "auth.account:register", "notification.email:send", "user.profile:read", "user.ai-profile:read")
+        for (forbidden in forbiddenForAiAgent) {
             val rejected = tokenRequest("client_credentials", mapOf("scope" to forbidden), "svc-ai-agent", aiAgentClientKey)
             assertThat(rejected.first).isEqualTo(400)
             assertThat(json.readTree(rejected.second).get("error").asText()).isEqualTo("invalid_scope")
         }
-        for (forbidden in listOf("ai.inference:invoke", "auth.ai-account:provision", "auth.account:register", "user.profile:read")) {
+        val forbiddenForAiGateway =
+            listOf(
+                "ai.inference:invoke",
+                "auth.ai-account:provision",
+                "user.ai-profile:write",
+                "auth.account:register",
+                "user.profile:read",
+            )
+        for (forbidden in forbiddenForAiGateway) {
             val rejected = tokenRequest("client_credentials", mapOf("scope" to forbidden), "svc-ai-gateway", aiGatewayClientKey)
+            assertThat(rejected.first).isEqualTo(400)
+            assertThat(json.readTree(rejected.second).get("error").asText()).isEqualTo("invalid_scope")
+        }
+        for ((clientId, key) in listOf("web-bff" to clientKey, "svc-auth-service" to serviceClientKey)) {
+            val rejected = tokenRequest("client_credentials", mapOf("scope" to "user.ai-profile:write"), clientId, key)
             assertThat(rejected.first).isEqualTo(400)
             assertThat(json.readTree(rejected.second).get("error").asText()).isEqualTo("invalid_scope")
         }
@@ -1242,6 +1259,8 @@ class Phase04Test {
         assertSessionProblem(accountResponse(path, body, gatewayToken), 401, "AUTH_UNAUTHENTICATED", path)
         val inferenceOnlyToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "ai.inference:invoke", "ai-gateway")
         assertSessionProblem(accountResponse(path, body, inferenceOnlyToken), 401, "AUTH_UNAUTHENTICATED", path)
+        val aiProfileOnlyToken = aiServiceToken("svc-ai-agent", aiAgentClientKey, "user.ai-profile:write", "user-service")
+        assertSessionProblem(accountResponse(path, body, aiProfileOnlyToken), 401, "AUTH_UNAUTHENTICATED", path)
     }
 
     @Test
@@ -1847,7 +1866,7 @@ class Phase04Test {
                 "auth.oauth.clients[1].service-scopes" to "notification.email:send",
                 "auth.oauth.clients[2].id" to "svc-ai-agent",
                 "auth.oauth.clients[2].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
-                "auth.oauth.clients[2].service-scopes" to "auth.ai-account:provision,ai.inference:invoke",
+                "auth.oauth.clients[2].service-scopes" to "auth.ai-account:provision,ai.inference:invoke,user.ai-profile:write",
                 "auth.oauth.clients[3].id" to "svc-ai-gateway",
                 "auth.oauth.clients[3].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
                 "auth.oauth.clients[3].service-scopes" to "ai.task:read",
