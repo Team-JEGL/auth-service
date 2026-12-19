@@ -3,7 +3,7 @@ plugins {
     kotlin("plugin.spring") version "2.5.0"
     id("org.springframework.boot") version "4.2.0"
     id("org.jetbrains.kotlinx.kover") version "0.9.11"
-    id("org.jlleitschuh.gradle.ktlint") version "15.0.0"
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.1"
 }
 
 group = "com.github.teamjegl.auth"
