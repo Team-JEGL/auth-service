@@ -159,9 +159,9 @@ class ResourceScopeCatalogTest {
     }
 
     @Test
-    fun `internal relationship scope registration is limited to the two service clients`() {
+    fun `internal relationship scope registration is limited to the content, activity and user service clients`() {
         val scope = "social.relationship.internal:read"
-        for (id in listOf("svc-content", "svc-activity")) {
+        for (id in listOf("svc-content", "svc-activity", "svc-user")) {
             val registered = requireNotNull(register(service(id, setOf(scope))).findByClientId(id))
             assertThat(registered.scopes).containsExactly(scope)
             assertThat(registered.authorizationGrantTypes).containsExactly(AuthorizationGrantType.CLIENT_CREDENTIALS)

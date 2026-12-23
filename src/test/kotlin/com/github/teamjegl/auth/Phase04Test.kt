@@ -938,7 +938,7 @@ class Phase04Test {
     }
 
     @Test
-    fun `only content and activity service credentials can obtain the internal relationship scope`() {
+    fun `only content, activity and user service credentials can obtain the internal relationship scope`() {
         for ((clientId, key) in relationshipClients) {
             serviceToken(clientId, key, INTERNAL_RELATIONSHIP_SCOPE, "social-service")
             assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to "social.relationship:read"), clientId, key))
@@ -1846,7 +1846,7 @@ class Phase04Test {
                 "svc-ai-gateway" to aiGatewayClientKey,
             )
         private val relationshipClients =
-            listOf("svc-content", "svc-activity").associateWith { RSAKeyGenerator(2048).keyID("phase04-$it").generate() }
+            listOf("svc-content", "svc-activity", "svc-user").associateWith { RSAKeyGenerator(2048).keyID("phase04-$it").generate() }
         private val serviceKeyFile =
             Files.createTempFile("auth-svc-", ".jwk").apply { Files.writeString(this, serviceClientKey.toJSONString()) }
         private val serverPort = java.net.ServerSocket(0).use { it.localPort }

@@ -441,6 +441,7 @@ class OAuthConfiguration(
                 "svc-ai-gateway" to mapOf("ai.task:read" to "ai-agent-service"),
                 "svc-content" to mapOf("social.relationship.internal:read" to "social-service"),
                 "svc-activity" to mapOf("social.relationship.internal:read" to "social-service"),
+                "svc-user" to mapOf("social.relationship.internal:read" to "social-service"),
             )
     }
 }
