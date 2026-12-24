@@ -929,6 +929,7 @@ class Phase04Test {
                 "svc-auth-service" to serviceClientKey,
                 "svc-ai-agent" to aiAgentClientKey,
                 "svc-ai-gateway" to aiGatewayClientKey,
+                "svc-challenge" to challengeClientKey,
             )
         for ((clientId, key) in clientCredentialsCallers) {
             val rejected = tokenRequest("client_credentials", mapOf("scope" to "badge.award:read"), clientId, key)
@@ -944,9 +945,47 @@ class Phase04Test {
             assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to "social.relationship:read"), clientId, key))
         }
 
-        for ((clientId, key) in existingServiceClients) {
+        for ((clientId, key) in existingServiceClients + mapOf("svc-challenge" to challengeClientKey)) {
             assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to INTERNAL_RELATIONSHIP_SCOPE), clientId, key))
         }
+    }
+
+    @Test
+    fun `only svc-challenge service credentials can obtain the reward badge verify scope`() {
+        serviceToken("svc-challenge", challengeClientKey, BADGE_VERIFY_SCOPE, "reward-service")
+
+        val forbiddenScopes =
+            listOf(
+                "badge.award:read",
+                "badge:manage",
+                "reward.point:debit",
+                "challenge:manage",
+                INTERNAL_RELATIONSHIP_SCOPE,
+                "auth.account:register",
+            )
+        for (scope in forbiddenScopes) {
+            assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to scope), "svc-challenge", challengeClientKey))
+        }
+
+        for ((clientId, key) in existingServiceClients + relationshipClients) {
+            assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to BADGE_VERIFY_SCOPE), clientId, key))
+        }
+    }
+
+    @Test
+    fun `BFF user authorization and refresh cannot obtain the reward badge verify scope`() {
+        val (session) = newSession()
+        val response = authorize(session, "openid badge.award:read $BADGE_VERIFY_SCOPE")
+        val error =
+            UriComponentsBuilder
+                .fromUriString(requireNotNull(response.redirectedUrl))
+                .build()
+                .queryParams
+                .getFirst("error")
+        assertThat(error).isEqualTo("invalid_scope")
+
+        val token = exchangeCode(issueCode(session, "openid badge.award:read"))
+        assertInvalidScope(refresh(token.get("refresh_token").asText(), BADGE_VERIFY_SCOPE))
     }
 
     @Test
@@ -974,7 +1013,7 @@ class Phase04Test {
             assertThat(claims.getStringClaim("scope")).isEqualTo("$scope openid")
             assertThat(UUID.fromString(claims.subject).version()).isEqualTo(7)
 
-            for ((clientId, key) in existingServiceClients + relationshipClients) {
+            for ((clientId, key) in existingServiceClients + relationshipClients + mapOf("svc-challenge" to challengeClientKey)) {
                 assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to scope), clientId, key))
             }
         }
@@ -1838,6 +1877,8 @@ class Phase04Test {
         private val aiAgentClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-ai-agent").generate()
         private val aiGatewayClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-ai-gateway").generate()
         private const val INTERNAL_RELATIONSHIP_SCOPE = "social.relationship.internal:read"
+        private const val BADGE_VERIFY_SCOPE = "reward.badge:verify"
+        private val challengeClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-challenge").generate()
         private val existingServiceClients =
             mapOf(
                 "web-bff" to clientKey,
@@ -1896,7 +1937,7 @@ class Phase04Test {
                 createContext("/jwks") { exchange ->
                     exchange.use {
                         val keys =
-                            (existingServiceClients + relationshipClients)
+                            (existingServiceClients + relationshipClients + mapOf("svc-challenge" to challengeClientKey))
                                 .values
                                 .joinToString(",") { key -> key.toPublicJWK().toJSONString() }
                         val body = """{"keys":[$keys]}""".toByteArray()
@@ -1974,6 +2015,10 @@ class Phase04Test {
                 registry.add("$prefix.jwks-uri") { "http://127.0.0.1:${stub.address.port}/jwks" }
                 registry.add("$prefix.service-scopes") { INTERNAL_RELATIONSHIP_SCOPE }
             }
+            val challengePrefix = "auth.oauth.clients[${4 + relationshipClients.size}]"
+            registry.add("$challengePrefix.id") { "svc-challenge" }
+            registry.add("$challengePrefix.jwks-uri") { "http://127.0.0.1:${stub.address.port}/jwks" }
+            registry.add("$challengePrefix.service-scopes") { BADGE_VERIFY_SCOPE }
         }
 
         @JvmStatic
