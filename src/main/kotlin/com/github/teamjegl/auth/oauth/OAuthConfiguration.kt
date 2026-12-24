@@ -442,6 +442,7 @@ class OAuthConfiguration(
                 "svc-content" to mapOf("social.relationship.internal:read" to "social-service"),
                 "svc-activity" to mapOf("social.relationship.internal:read" to "social-service"),
                 "svc-user" to mapOf("social.relationship.internal:read" to "social-service"),
+                "svc-challenge" to mapOf("reward.badge:verify" to "reward-service"),
             )
     }
 }

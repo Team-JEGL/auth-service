@@ -17,6 +17,15 @@ Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka�
     - Refresh는 RFC 6749 §6을 따릅니다. 요청 `scope`는 원래 grant의 부분집합이어야 하며, 아니면 `invalid_scope`입니다. 교체 Refresh Token의 scope는 기존 Refresh Token과 같습니다. 관리자 scope는 refresh마다 `ROLE_ADMIN`, MFA, 현재 `account.administrator`를 한 번 판정해 발급할 Access Token에서만 뺍니다. 역할이 복원되면 다음 refresh부터 다시 발급합니다. 관리자 scope만 요청했는데 빼고 나서 남는 scope가 없으면 `invalid_scope`이며, Refresh Token은 그대로 유효합니다.
     - 매 refresh에서 다시 확인하므로 관리자 역할 회수는 관리자 scope에 한해 최대 Access Token 수명(15분) 안에 반영됩니다. 이미 발급된 Access JWT는 만료까지 유효합니다. 관리자 scope가 아닌 권한은 이 재확인 대상이 아닙니다. refresh로 받은 JWT의 `roles` claim은 로그인 시점 값을 유지하므로, 역할이 회수된 뒤에도 `ADMIN`이 남습니다(후속 작업). 관리자 권한 판단에는 `roles`가 아니라 관리자 scope를 사용합니다.
   - `svc-ai-agent`는 최소 권한 서비스 클라이언트(`private_key_jwt` + `client_credentials`, `redirect-uri` 없음)로 `auth.ai-account:provision`(audience `auth-service`), `ai.inference:invoke`(audience `ai-gateway`), `user.ai-profile:write`(audience `user-service`)만 등록할 수 있습니다. `svc-ai-gateway`는 `ai.task:read`(audience `ai-agent-service`)만 등록할 수 있습니다.
+  - D-V41-105에 따라 `svc-challenge`는 최소 권한 서비스 클라이언트(`private_key_jwt` + `client_credentials`, `redirect-uri`·`user-scopes` 없음)로 `reward.badge:verify`(audience `reward-service`)만 등록할 수 있습니다. 다른 클라이언트나 `user-scopes`에 `reward.badge:verify`를 넣으면 기동하지 않습니다.
+    - 운영 등록 절차(실제 값은 비밀 저장소·배포 설정에서만 관리하며 저장소에 넣지 않습니다):
+      - `auth-service`는 `private_key_jwt`(RS256)만 사용하므로 클라이언트 비밀키(`client_secret`)를 두지 않습니다. `svc-challenge` 전용 RS256 개인 RSA JWK(2048비트 이상, `kid`·`alg=RS256`·`use=sig` 필수, 발급자 서명 키 및 타 서비스 키와 별도 생성)를 비밀 저장소에 등록해 `challenge-service`에만 마운트하고, 공개키만 `challenge-service`의 HTTPS JWKS 엔드포인트에 게시합니다.
+      - `auth-service` 배포 환경의 `auth.oauth.clients[]`에 새 항목을 추가합니다(Spring Boot 환경변수 예시, `<N>`은 기존 목록 다음 인덱스):
+        - `AUTH_OAUTH_CLIENTS_<N>_ID` (`auth.oauth.clients[<N>].id`): `svc-challenge`
+        - `AUTH_OAUTH_CLIENTS_<N>_JWKS_URI` (`auth.oauth.clients[<N>].jwks-uri`): `challenge-service`가 공개키를 게시하는 HTTPS JWKS URI
+        - `AUTH_OAUTH_CLIENTS_<N>_SERVICE_SCOPES` (`auth.oauth.clients[<N>].service-scopes`): `reward.badge:verify`
+        - `redirect-uri`와 `user-scopes`는 비워 둡니다.
+      - `auth-service` 설정을 반영해 재기동한 뒤, `reward-service`의 내부 배지 공개 보상 확인 API(`GET /api/v1/internal/badge-reward-eligibility/{badgeId}`)에서 `aud=reward-service`·`scope=reward.badge:verify`·`svc-challenge` 검증이 준비되면 `challenge-service`의 client assertion(`aud=<issuer>/oauth2/token`) 호출을 활성화합니다.
   - `account.account_type`(`HUMAN` 기본값 | `AI_AGENT`, V9)으로 AI 유저 계정을 구분합니다. `AI_AGENT` 계정은 이메일·비밀번호·관리자 권한을 가질 수 없으며 일반 로그인·OAuth 인가·관리자 MFA·비밀번호 재설정·소셜 로그인 경로가 차단됩니다.
   - 내부 AI 계정 프로비저닝 API(`POST /api/v1/internal/ai-accounts`, `GET /api/v1/internal/ai-accounts/{accountId}`)는 `auth-service` audience와 `auth.ai-account:provision` scope를 가진 `svc-ai-agent` 서비스 토큰으로만 호출할 수 있으며 `provisioningKey` 기준으로 멱등 생성합니다.
   - E1 계약의 `social.group:*`, `social.membership:read`는 결정 전까지 발급하지 않으며, 설정에 넣으면 기동하지 않습니다.

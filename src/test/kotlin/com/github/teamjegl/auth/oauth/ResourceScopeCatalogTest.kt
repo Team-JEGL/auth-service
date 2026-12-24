@@ -29,6 +29,7 @@ class ResourceScopeCatalogTest {
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-notification-service", setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-agent", setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-gateway", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-challenge", setOf(scope))) }
         }
     }
 
@@ -44,6 +45,7 @@ class ResourceScopeCatalogTest {
         assertThatIllegalArgumentException().isThrownBy { register(service("svc-notification-service", setOf("badge.award:read"))) }
         assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-agent", setOf("badge.award:read"))) }
         assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-gateway", setOf("badge.award:read"))) }
+        assertThatIllegalArgumentException().isThrownBy { register(service("svc-challenge", setOf("badge.award:read"))) }
         assertThatIllegalArgumentException().isThrownBy {
             register(service("svc-auth-service", setOf("notification.email:send")).copy(userScopes = setOf("badge.award:read")))
         }
@@ -57,6 +59,7 @@ class ResourceScopeCatalogTest {
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-auth-service", setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-agent", setOf(scope))) }
             assertThatIllegalArgumentException().isThrownBy { register(service("svc-ai-gateway", setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(service("svc-challenge", setOf(scope))) }
         }
     }
 
@@ -168,8 +171,68 @@ class ResourceScopeCatalogTest {
         }
         assertThatIllegalArgumentException().isThrownBy { register(bff(userScopes = setOf(scope))) }
         assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
-        for (id in listOf("svc-auth-service", "svc-notification-service", "svc-ai-agent", "svc-ai-gateway", "project-b")) {
+        for (id in listOf("svc-auth-service", "svc-notification-service", "svc-ai-agent", "svc-ai-gateway", "svc-challenge", "project-b")) {
             assertThatIllegalArgumentException().isThrownBy { register(service(id, setOf(scope))) }
+        }
+    }
+
+    @Test
+    fun `svc-challenge is registered only with reward badge verify scope and client credentials`() {
+        val registered = requireNotNull(register(service("svc-challenge", setOf(BADGE_VERIFY_SCOPE))).findByClientId("svc-challenge"))
+        assertThat(registered.scopes).containsExactly(BADGE_VERIFY_SCOPE)
+        assertThat(registered.authorizationGrantTypes).containsExactly(AuthorizationGrantType.CLIENT_CREDENTIALS)
+        assertThat(registered.redirectUris).isEmpty()
+
+        val forbiddenScopes =
+            setOf(
+                "reward.point:debit",
+                "badge:manage",
+                "badge.award:read",
+                "challenge:manage",
+                "social.relationship.internal:read",
+                "auth.account:register",
+                "notification.email:send",
+                "auth.account.contact:read",
+                "auth.ai-account:provision",
+                "ai.task:read",
+            )
+        for (forbidden in forbiddenScopes) {
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-challenge", setOf(BADGE_VERIFY_SCOPE, forbidden)))
+            }
+        }
+        assertThatIllegalArgumentException().isThrownBy {
+            register(
+                service("svc-challenge", setOf(BADGE_VERIFY_SCOPE))
+                    .copy(redirectUri = URI.create("https://challenge.example.test/callback")),
+            )
+        }
+        for (userScope in setOf("openid", "user.profile:read", "badge.award:read", "challenge.participation:read", BADGE_VERIFY_SCOPE)) {
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service("svc-challenge", setOf(BADGE_VERIFY_SCOPE)).copy(userScopes = setOf(userScope)))
+            }
+        }
+    }
+
+    @Test
+    fun `other clients cannot register reward badge verify scope`() {
+        assertThatIllegalArgumentException().isThrownBy {
+            register(bff(userScopes = setOf("openid", "user.profile:read", BADGE_VERIFY_SCOPE)))
+        }
+        assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(BADGE_VERIFY_SCOPE))) }
+        val otherClients =
+            listOf(
+                "svc-auth-service",
+                "svc-notification-service",
+                "svc-ai-agent",
+                "svc-ai-gateway",
+                "svc-content",
+                "svc-activity",
+                "svc-user",
+                "project-b",
+            )
+        for (id in otherClients) {
+            assertThatIllegalArgumentException().isThrownBy { register(service(id, setOf(BADGE_VERIFY_SCOPE))) }
         }
     }
 
@@ -233,5 +296,6 @@ class ResourceScopeCatalogTest {
 
         val AI_AGENT_SCOPES = setOf("auth.ai-account:provision", "ai.inference:invoke", "user.ai-profile:write")
         val AI_GATEWAY_SCOPES = setOf("ai.task:read")
+        const val BADGE_VERIFY_SCOPE = "reward.badge:verify"
     }
 }
