@@ -250,6 +250,78 @@ class ResourceScopeCatalogTest {
         }
     }
 
+    @Test
+    fun `info-desk user scopes are delegated only to web-bff for ai-agent-service`() {
+        val registered = register(bff(userScopes = setOf("openid") + INFO_DESK_SCOPES)).findByClientId("web-bff")
+        assertThat(requireNotNull(registered).scopes).containsAll(INFO_DESK_SCOPES)
+        for (scope in INFO_DESK_SCOPES) {
+            assertThat(OAuthConfiguration.userAudiences[scope]).isEqualTo("ai-agent-service")
+        }
+
+        val omitted = register(bff(userScopes = setOf("openid", "user.profile:read"))).findByClientId("web-bff")
+        assertThat(requireNotNull(omitted).scopes).doesNotContainAnyElementsOf(INFO_DESK_SCOPES)
+
+        for (scope in INFO_DESK_SCOPES) {
+            assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy {
+                register(bff(userScopes = setOf("openid", scope)).copy(id = "project-b"))
+            }
+            for (clientId in ALL_SERVICE_CLIENTS) {
+                assertThatIllegalArgumentException().isThrownBy { register(service(clientId, setOf(scope))) }
+                assertThatIllegalArgumentException().isThrownBy {
+                    register(service(clientId, emptySet()).copy(userScopes = setOf(scope)))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `public profile and privacy user scopes are delegated only to web-bff for user-service`() {
+        val registered = register(bff(userScopes = setOf("openid") + USER_PRIVACY_AND_PUBLIC_SCOPES)).findByClientId("web-bff")
+        assertThat(requireNotNull(registered).scopes).containsAll(USER_PRIVACY_AND_PUBLIC_SCOPES)
+        for (scope in USER_PRIVACY_AND_PUBLIC_SCOPES) {
+            assertThat(OAuthConfiguration.userAudiences[scope]).isEqualTo("user-service")
+        }
+
+        val omitted = register(bff(userScopes = setOf("openid", "user.profile:read"))).findByClientId("web-bff")
+        assertThat(requireNotNull(omitted).scopes).doesNotContainAnyElementsOf(USER_PRIVACY_AND_PUBLIC_SCOPES)
+
+        for (scope in USER_PRIVACY_AND_PUBLIC_SCOPES) {
+            assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy {
+                register(bff(userScopes = setOf("openid", scope)).copy(id = "project-b"))
+            }
+            for (clientId in ALL_SERVICE_CLIENTS) {
+                assertThatIllegalArgumentException().isThrownBy { register(service(clientId, setOf(scope))) }
+                assertThatIllegalArgumentException().isThrownBy {
+                    register(service(clientId, emptySet()).copy(userScopes = setOf(scope)))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `unregistered Wave 2 and Wave 3 scopes cannot be registered for any client`() {
+        val unregistered =
+            setOf(
+                "reward.point:debit",
+                "asset.wallet:issue",
+                "asset.wallet:debit",
+                "asset.wallet:read",
+                "community.space:read",
+                "community.space:write",
+                "community.space:admin",
+                "ai.info-desk:admin",
+            )
+        for (scope in unregistered) {
+            assertThatIllegalArgumentException().isThrownBy { register(bff(userScopes = setOf("openid", scope))) }
+            assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
+            for (clientId in ALL_SERVICE_CLIENTS) {
+                assertThatIllegalArgumentException().isThrownBy { register(service(clientId, setOf(scope))) }
+            }
+        }
+    }
+
     private fun register(vararg clients: OAuthPolicy.Client) =
         OAuthConfiguration(OAuthPolicy(URI.create("https://auth.example.test"), Path.of("unused.jwk"), clients.toList()))
             .registeredClients()
@@ -296,6 +368,19 @@ class ResourceScopeCatalogTest {
 
         val AI_AGENT_SCOPES = setOf("auth.ai-account:provision", "ai.inference:invoke", "user.ai-profile:write")
         val AI_GATEWAY_SCOPES = setOf("ai.task:read")
+        val INFO_DESK_SCOPES = setOf("ai.info-desk:read", "ai.info-desk.handoff:write")
+        val USER_PRIVACY_AND_PUBLIC_SCOPES = setOf("user.profile.public:read", "user.privacy:read", "user.privacy:write")
+        val ALL_SERVICE_CLIENTS =
+            listOf(
+                "svc-auth-service",
+                "svc-notification-service",
+                "svc-ai-agent",
+                "svc-ai-gateway",
+                "svc-content",
+                "svc-activity",
+                "svc-user",
+                "svc-challenge",
+            )
         const val BADGE_VERIFY_SCOPE = "reward.badge:verify"
     }
 }

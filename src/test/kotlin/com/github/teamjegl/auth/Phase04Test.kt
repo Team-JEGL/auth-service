@@ -1019,6 +1019,114 @@ class Phase04Test {
         }
     }
 
+    @Test
+    fun `AI info-desk user scopes are issued only to BFF users with ai-agent-service audience`() {
+        val (session) = newSession()
+        val infoDeskScopes = listOf("ai.info-desk:read", "ai.info-desk.handoff:write")
+        val allClientCredentialsCallers = existingServiceClients + relationshipClients + mapOf("svc-challenge" to challengeClientKey)
+
+        for (scope in infoDeskScopes) {
+            val tokenResponse = exchangeCode(issueCode(session, "openid $scope"))
+            val claims = signedClaims(tokenResponse.get("access_token").asText())
+            assertThat(claims.audience).containsExactly("ai-agent-service")
+            assertThat(claims.getStringClaim("scope")).isEqualTo("$scope openid")
+            assertThat(UUID.fromString(claims.subject).version()).isEqualTo(7)
+            assertThat(claims.subject).isNotEqualTo(claims.getStringClaim("client_id"))
+            assertThat(claims.getStringListClaim("roles")).containsExactly("USER")
+
+            // Refresh preserves granted scope and rejects ungranted scopes.
+            val refreshed = json.readTree(refresh(tokenResponse.get("refresh_token").asText(), scope).second)
+            assertThat(signedClaims(refreshed.get("access_token").asText()).audience).containsExactly("ai-agent-service")
+            val otherScope = infoDeskScopes.first { it != scope }
+            assertInvalidScope(refresh(refreshed.get("refresh_token").asText(), otherScope))
+
+            for ((clientId, key) in allClientCredentialsCallers) {
+                assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to scope), clientId, key))
+            }
+        }
+
+        val combinedToken =
+            exchangeCode(issueCode(session, "ai.info-desk:read ai.info-desk.handoff:write"))
+                .get("access_token")
+                .asText()
+        val combined = signedClaims(combinedToken)
+        assertThat(combined.audience).containsExactly("ai-agent-service")
+        assertThat(combined.getStringClaim("scope")).isEqualTo("ai.info-desk.handoff:write ai.info-desk:read")
+    }
+
+    @Test
+    fun `public profile and privacy user scopes are issued only to BFF users with user-service audience`() {
+        val (session) = newSession()
+        val userScopes = listOf("user.profile.public:read", "user.privacy:read", "user.privacy:write")
+        val allClientCredentialsCallers = existingServiceClients + relationshipClients + mapOf("svc-challenge" to challengeClientKey)
+
+        for (scope in userScopes) {
+            val tokenResponse = exchangeCode(issueCode(session, "openid $scope"))
+            val claims = signedClaims(tokenResponse.get("access_token").asText())
+            assertThat(claims.audience).containsExactly("user-service")
+            assertThat(claims.getStringClaim("scope")).isEqualTo("openid $scope")
+            assertThat(UUID.fromString(claims.subject).version()).isEqualTo(7)
+            assertThat(claims.subject).isNotEqualTo(claims.getStringClaim("client_id"))
+
+            val refreshed = json.readTree(refresh(tokenResponse.get("refresh_token").asText(), scope).second)
+            assertThat(signedClaims(refreshed.get("access_token").asText()).audience).containsExactly("user-service")
+            assertInvalidScope(refresh(refreshed.get("refresh_token").asText(), "ai.info-desk:read"))
+
+            for ((clientId, key) in allClientCredentialsCallers) {
+                assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to scope), clientId, key))
+            }
+        }
+    }
+
+    @Test
+    fun `service clients receive tokens only for their exact allowed scopes and reject all disallowed scopes`() {
+        val allowedByClient =
+            mapOf(
+                "web-bff" to (clientKey to mapOf("auth.account:register" to "auth-service")),
+                "svc-auth-service" to (serviceClientKey to mapOf("notification.email:send" to "notification-service")),
+                "svc-ai-agent" to
+                    (
+                        aiAgentClientKey to
+                            mapOf(
+                                "auth.ai-account:provision" to "auth-service",
+                                "ai.inference:invoke" to "ai-gateway",
+                                "user.ai-profile:write" to "user-service",
+                            )
+                    ),
+                "svc-ai-gateway" to (aiGatewayClientKey to mapOf("ai.task:read" to "ai-agent-service")),
+                "svc-content" to
+                    (requireNotNull(relationshipClients["svc-content"]) to mapOf(INTERNAL_RELATIONSHIP_SCOPE to "social-service")),
+                "svc-activity" to
+                    (requireNotNull(relationshipClients["svc-activity"]) to mapOf(INTERNAL_RELATIONSHIP_SCOPE to "social-service")),
+                "svc-user" to
+                    (requireNotNull(relationshipClients["svc-user"]) to mapOf(INTERNAL_RELATIONSHIP_SCOPE to "social-service")),
+                "svc-challenge" to (challengeClientKey to mapOf(BADGE_VERIFY_SCOPE to "reward-service")),
+            )
+        val extraDisallowed =
+            setOf(
+                "ai.info-desk:read",
+                "ai.info-desk.handoff:write",
+                "user.profile.public:read",
+                "user.privacy:read",
+                "user.privacy:write",
+                "badge:manage",
+                "reward.point:debit",
+                "asset.wallet:issue",
+            )
+        val allKnownServiceScopes = allowedByClient.values.flatMap { (_, scopes) -> scopes.keys }.toSet()
+
+        for ((clientId, entry) in allowedByClient) {
+            val (key, allowedScopes) = entry
+            for ((scope, audience) in allowedScopes) {
+                serviceToken(clientId, key, scope, audience)
+            }
+            val disallowedScopes = (allKnownServiceScopes - allowedScopes.keys) + extraDisallowed
+            for (disallowed in disallowedScopes) {
+                assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to disallowed), clientId, key))
+            }
+        }
+    }
+
     private fun assertInvalidScope(response: Pair<Int, String>) {
         assertThat(response.first).isEqualTo(400)
         val body = json.readTree(response.second)
@@ -1983,9 +2091,11 @@ class Phase04Test {
                 // Unreachable on purpose: notifications stay in the outbox so the tests can observe them.
                 "auth.oauth.clients[0].back-channel-logout-uri" to "https://127.0.0.1:1/backchannel-logout",
                 "auth.oauth.clients[0].user-scopes" to
-                    "openid,auth.account:read,auth.session:manage,user.profile:read,badge.award:read," +
+                    "openid,auth.account:read,auth.session:manage,user.profile:read," +
+                    "user.profile.public:read,user.privacy:read,user.privacy:write,badge.award:read," +
                     "social.relationship:read,social.relationship:write,content.catalog:read,content.catalog:write," +
-                    "activity.record:read,activity.record:write,content.review:manage,content.category:manage," +
+                    "activity.record:read,activity.record:write,ai.info-desk:read,ai.info-desk.handoff:write," +
+                    "content.review:manage,content.category:manage," +
                     "challenge:manage,badge:manage,ai.agent:admin,ai.kill-switch:approve,ai.kill-switch:release",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.oauth.clients[1].id" to "svc-auth-service",

@@ -410,6 +410,10 @@ class OAuthConfiguration(
                 "auth.session:manage" to "auth-service",
                 "user.profile:read" to "user-service",
                 "user.profile:write" to "user-service",
+                // E1 / Q-04 (D-V41-09·104, DL-U01): other-user profile view/search and profile privacy settings.
+                "user.profile.public:read" to "user-service",
+                "user.privacy:read" to "user-service",
+                "user.privacy:write" to "user-service",
                 "challenge.participation:read" to "challenge-service",
                 "challenge.participation:write" to "challenge-service",
                 "reward:read" to "reward-service",
@@ -425,6 +429,9 @@ class OAuthConfiguration(
                 "content.catalog:write" to "content-service",
                 "activity.record:read" to "activity-service",
                 "activity.record:write" to "activity-service",
+                // DL-AI01 / DL-A01 (Duet-D75, D-V41-115): AI info-desk shift/handoff user scopes.
+                "ai.info-desk:read" to "ai-agent-service",
+                "ai.info-desk.handoff:write" to "ai-agent-service",
             )
         private val delegatedAudiences = userAudiences + AdministratorScopes.audiences
         private val serviceScopes =
