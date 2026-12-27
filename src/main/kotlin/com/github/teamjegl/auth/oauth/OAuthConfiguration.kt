@@ -36,6 +36,7 @@ import org.springframework.security.oauth2.jwt.JwtValidators
 import org.springframework.security.oauth2.jwt.MappedJwtClaimSetConverter
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientCredentialsAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2RefreshTokenAuthenticationProvider
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2TokenRevocationAuthenticationProvider
 import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository
@@ -367,6 +368,7 @@ class OAuthConfiguration(
         }
         val audience = scopes.mapNotNull(mapping::get).distinct().sorted()
         if (audience.isEmpty()) throw OAuth2AuthenticationException(OAuth2ErrorCodes.INVALID_SCOPE)
+        if (client == "svc-community") validateCommunityTarget(context, audience.single())
         val claims = context.claims
         claims
             .audience(audience)
@@ -389,6 +391,17 @@ class OAuthConfiguration(
                 .claim("sid", sessions.idFor(requireNotNull(context.authorization).id).toString())
         } else {
             claims.subject(client)
+        }
+    }
+
+    private fun validateCommunityTarget(
+        context: JwtEncodingContext,
+        audience: String,
+    ) {
+        val grant = requireNotNull(context.getAuthorizationGrant<OAuth2ClientCredentialsAuthenticationToken>())
+        for (name in listOf("audience", "resource")) {
+            val target = grant.additionalParameters[name] ?: continue
+            if (target != audience) throw OAuth2AuthenticationException("invalid_target")
         }
     }
 
@@ -448,6 +461,7 @@ class OAuthConfiguration(
                 "svc-ai-gateway" to mapOf("ai.task:read" to "ai-agent-service"),
                 "svc-content" to mapOf("social.relationship.internal:read" to "social-service"),
                 "svc-activity" to mapOf("social.relationship.internal:read" to "social-service"),
+                "svc-community" to mapOf("social.relationship.internal:read" to "social-service"),
                 "svc-user" to mapOf("social.relationship.internal:read" to "social-service"),
                 "svc-challenge" to mapOf("reward.badge:verify" to "reward-service"),
             )
