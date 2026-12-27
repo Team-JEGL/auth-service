@@ -45,7 +45,8 @@ class AdministratorScopes(
 
         /**
          * Administrator scopes requiring ADMIN role and completed MFA: E1 `scopes.yaml` `kind: admin` entries
-         * (content, challenge, badge; D-B16) and AI management / kill-switch scopes (D-V41-28).
+         * (content, challenge, badge; D-B16), AI management / kill-switch scopes (D-V41-28) and the platform
+         * administrator scope of community-v0.2.0 `scopes.yaml`.
          */
         val audiences: Map<String, String> =
             mapOf(
@@ -56,6 +57,7 @@ class AdministratorScopes(
                 "ai.agent:admin" to "ai-agent-service",
                 "ai.kill-switch:approve" to "ai-agent-service",
                 "ai.kill-switch:release" to "ai-agent-service",
+                "community.space:admin" to "community-service",
             )
     }
 }

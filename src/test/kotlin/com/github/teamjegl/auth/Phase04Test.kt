@@ -1114,6 +1114,10 @@ class Phase04Test {
                 "badge:manage",
                 "reward.point:debit",
                 "asset.wallet:issue",
+                "community.space:read",
+                "community.space:write",
+                "community.space:admin",
+                COMMUNITY_ACCESS_SCOPE,
             )
         val allKnownServiceScopes = allowedByClient.values.flatMap { (_, scopes) -> scopes.keys }.toSet()
 
@@ -1134,15 +1138,81 @@ class Phase04Test {
         val client = "svc-community"
         val key = relationshipClients.getValue(client)
         val scope = INTERNAL_RELATIONSHIP_SCOPE
-        for (extra in listOf("social.relationship:read", "social.relationship:write", BADGE_VERIFY_SCOPE)) {
+        val forbiddenExtras =
+            listOf(
+                "social.relationship:read",
+                "social.relationship:write",
+                BADGE_VERIFY_SCOPE,
+                "community.space:read",
+                COMMUNITY_ACCESS_SCOPE,
+            )
+        for (extra in forbiddenExtras) {
             assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to "$scope $extra"), client, key))
         }
         for (target in listOf("audience", "resource")) {
-            val parameters = mapOf("scope" to scope, target to "reward-service")
-            val (status, body) = tokenRequest("client_credentials", parameters, client, key)
-            assertThat(status).isEqualTo(400)
-            assertThat(json.readTree(body).get("error").asText()).isEqualTo("invalid_target")
-            assertThat(json.readTree(body).has("access_token")).isFalse()
+            for (audience in listOf("reward-service", "community-service")) {
+                val parameters = mapOf("scope" to scope, target to audience)
+                val (status, body) = tokenRequest("client_credentials", parameters, client, key)
+                assertThat(status).isEqualTo(400)
+                assertThat(json.readTree(body).get("error").asText()).isEqualTo("invalid_target")
+                assertThat(json.readTree(body).has("access_token")).isFalse()
+            }
+        }
+    }
+
+    @Test
+    fun `community space user scopes are issued only to BFF users with community-service audience`() {
+        val (session) = newSession()
+        val userScopes = listOf("community.space:read", "community.space:write")
+        for (scope in userScopes) {
+            val response = exchangeCode(issueCode(session, "openid $scope"))
+            val claims = signedClaims(response.get("access_token").asText())
+            assertThat(claims.audience).containsExactly("community-service")
+            assertThat(claims.getStringClaim("scope")).isEqualTo("$scope openid")
+            assertThat(UUID.fromString(claims.subject).version()).isEqualTo(7)
+            assertThat(claims.getStringListClaim("roles")).containsExactly("USER")
+
+            // A refresh cannot widen the grant to the other user scope, the administrator scope or the service scope.
+            for (other in userScopes - scope + "community.space:admin" + COMMUNITY_ACCESS_SCOPE) {
+                assertInvalidScope(refresh(response.get("refresh_token").asText(), "$scope $other"))
+            }
+        }
+
+        // The administrator scope is dropped for a regular user, alone or mixed with user scopes.
+        val mixed = exchangeCode(issueCode(session, "community.space:read community.space:write community.space:admin"))
+        val mixedClaims = signedClaims(mixed.get("access_token").asText())
+        assertThat(mixedClaims.audience).containsExactly("community-service")
+        assertThat(mixedClaims.getStringClaim("scope")).isEqualTo("community.space:read community.space:write")
+        assertInvalidScope(exchangeCodeResponse(issueCode(session, "community.space:admin")))
+
+        // Tokens for other resource servers do not carry the community audience.
+        val profile = signedClaims(exchangeCode(issueCode(session, "openid user.profile:read")).get("access_token").asText())
+        assertThat(profile.audience).containsExactly("user-service")
+    }
+
+    @Test
+    fun `MFA administrators receive the community administrator scope only for community-service`() {
+        val claims =
+            signedClaims(exchangeCode(issueCode(administratorSession(), "community.space:admin")).get("access_token").asText())
+        assertThat(claims.audience).containsExactly("community-service")
+        assertThat(claims.getStringClaim("scope")).isEqualTo("community.space:admin")
+        assertThat(claims.getStringListClaim("roles")).contains("ADMIN")
+        assertThat(claims.getStringListClaim("amr")).contains("mfa")
+    }
+
+    @Test
+    fun `community access check scope is never issued to users, administrators or any client`() {
+        for (session in listOf(newSession().first, administratorSession())) {
+            for (scope in listOf(COMMUNITY_ACCESS_SCOPE, "openid community.space:read $COMMUNITY_ACCESS_SCOPE")) {
+                val redirect = UriComponentsBuilder.fromUriString(requireNotNull(authorize(session, scope).redirectedUrl)).build()
+                assertThat(redirect.queryParams.getFirst("error")).isEqualTo("invalid_scope")
+                assertThat(redirect.queryParams.getFirst("code")).isNull()
+            }
+        }
+
+        val clients = existingServiceClients + relationshipClients + mapOf("svc-challenge" to challengeClientKey)
+        for ((clientId, key) in clients) {
+            assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to COMMUNITY_ACCESS_SCOPE), clientId, key))
         }
     }
 
@@ -1201,7 +1271,8 @@ class Phase04Test {
         @Suppress("UNCHECKED_CAST")
         (passwordOnlyAdmin.details as MutableMap<String, String>).remove("mfa")
         assertThat(passwordOnlyAdmin.authorities.map { it.authority }).contains("ROLE_ADMIN")
-        val authorization = userAuthorization(passwordOnlyAdmin, setOf("openid", "user.profile:read") + ADMIN_SCOPE_SET)
+        val requestedScopes = setOf("openid", "user.profile:read") + ADMIN_SCOPE_SET + P1_ADMIN_SCOPE_SET
+        val authorization = userAuthorization(passwordOnlyAdmin, requestedScopes)
         authorizations.save(authorization)
         assertThat(requireNotNull(authorizations.findById(authorization.id)).authorizedScopes)
             .containsExactlyInAnyOrder("openid", "user.profile:read")
@@ -1396,7 +1467,7 @@ class Phase04Test {
     }
 
     @Test
-    fun `MFA administrators receive challenge, badge, AI admin and kill-switch scopes and lose them when revoked`() {
+    fun `MFA administrators receive challenge, badge, AI admin, kill-switch and community scopes and lose them when revoked`() {
         val (regularSession) = newSession()
         val regularResponse = exchangeCode(issueCode(regularSession, "openid user.profile:read $P1_ADMIN_SCOPES"))
         assertThat(regularResponse.get("scope").asText()).isEqualTo("openid user.profile:read")
@@ -1411,7 +1482,8 @@ class Phase04Test {
         assertThat(response.get("scope").asText().split(' '))
             .containsExactlyInAnyOrderElementsOf(setOf("openid", "user.profile:read") + P1_ADMIN_SCOPE_SET)
         val claims = signedClaims(response.get("access_token").asText())
-        assertThat(claims.audience).containsExactly("ai-agent-service", "challenge-service", "reward-service", "user-service")
+        assertThat(claims.audience)
+            .containsExactly("ai-agent-service", "challenge-service", "community-service", "reward-service", "user-service")
         assertThat(claims.getStringListClaim("roles")).contains("ADMIN")
         assertThat(claims.getStringListClaim("amr")).containsExactly("pwd", "otp", "mfa")
 
@@ -1991,7 +2063,9 @@ class Phase04Test {
         private const val HEADER_SECRET = "synthetic-unexpected-header-secret"
         private const val ADMIN_SCOPES = "content.review:manage content.category:manage"
         private val ADMIN_SCOPE_SET = ADMIN_SCOPES.split(' ').toSet()
-        private const val P1_ADMIN_SCOPES = "challenge:manage badge:manage ai.agent:admin ai.kill-switch:approve ai.kill-switch:release"
+        private const val P1_ADMIN_SCOPES =
+            "challenge:manage badge:manage ai.agent:admin ai.kill-switch:approve ai.kill-switch:release " +
+                "community.space:admin"
         private val P1_ADMIN_SCOPE_SET = P1_ADMIN_SCOPES.split(' ').toSet()
         private val verifier = "K".repeat(43)
         private val signingKey =
@@ -2004,6 +2078,7 @@ class Phase04Test {
         private val aiAgentClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-ai-agent").generate()
         private val aiGatewayClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-ai-gateway").generate()
         private const val INTERNAL_RELATIONSHIP_SCOPE = "social.relationship.internal:read"
+        private const val COMMUNITY_ACCESS_SCOPE = "community.access:check"
         private const val BADGE_VERIFY_SCOPE = "reward.badge:verify"
         private val challengeClientKey = RSAKeyGenerator(2048).keyID("phase04-svc-challenge").generate()
         private val existingServiceClients =
@@ -2116,7 +2191,8 @@ class Phase04Test {
                     "social.relationship:read,social.relationship:write,content.catalog:read,content.catalog:write," +
                     "activity.record:read,activity.record:write,ai.info-desk:read,ai.info-desk.handoff:write," +
                     "content.review:manage,content.category:manage," +
-                    "challenge:manage,badge:manage,ai.agent:admin,ai.kill-switch:approve,ai.kill-switch:release",
+                    "challenge:manage,badge:manage,ai.agent:admin,ai.kill-switch:approve,ai.kill-switch:release," +
+                    "community.space:read,community.space:write,community.space:admin",
                 "auth.oauth.clients[0].service-scopes" to "auth.account:register",
                 "auth.oauth.clients[1].id" to "svc-auth-service",
                 "auth.oauth.clients[1].jwks-uri" to "http://127.0.0.1:${stub.address.port}/jwks",
