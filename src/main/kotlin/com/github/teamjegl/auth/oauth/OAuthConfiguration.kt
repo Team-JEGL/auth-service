@@ -445,6 +445,9 @@ class OAuthConfiguration(
                 // DL-AI01 / DL-A01 (Duet-D75, D-V41-115): AI info-desk shift/handoff user scopes.
                 "ai.info-desk:read" to "ai-agent-service",
                 "ai.info-desk.handoff:write" to "ai-agent-service",
+                // community-v0.2.0 scopes.yaml: community.space:admin is in AdministratorScopes.
+                "community.space:read" to "community-service",
+                "community.space:write" to "community-service",
             )
         private val delegatedAudiences = userAudiences + AdministratorScopes.audiences
         private val serviceScopes =
@@ -465,5 +468,12 @@ class OAuthConfiguration(
                 "svc-user" to mapOf("social.relationship.internal:read" to "social-service"),
                 "svc-challenge" to mapOf("reward.badge:verify" to "reward-service"),
             )
+
+        /**
+         * Service scopes whose contract (community-v0.2.0 `scopes.yaml`) lists no client yet (`clients: []`). They are
+         * deliberately absent from [serviceScopes] and [delegatedAudiences], so no client can register or obtain them.
+         * Once the contract names a consumer, move the entry to that client in [serviceScopes].
+         */
+        internal val unassignedServiceScopes = mapOf("community.access:check" to "community-service")
     }
 }

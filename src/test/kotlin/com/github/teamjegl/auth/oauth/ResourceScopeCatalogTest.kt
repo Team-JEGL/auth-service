@@ -76,6 +76,7 @@ class ResourceScopeCatalogTest {
                 "ai.agent:admin" to "ai-agent-service",
                 "ai.kill-switch:approve" to "ai-agent-service",
                 "ai.kill-switch:release" to "ai-agent-service",
+                "community.space:admin" to "community-service",
             ),
         )
     }
@@ -302,6 +303,51 @@ class ResourceScopeCatalogTest {
     }
 
     @Test
+    fun `community space user scopes are delegated only to web-bff for community-service`() {
+        val registered = register(bff(userScopes = setOf("openid") + COMMUNITY_USER_SCOPES)).findByClientId("web-bff")
+        assertThat(requireNotNull(registered).scopes).containsExactlyInAnyOrderElementsOf(setOf("openid") + COMMUNITY_USER_SCOPES)
+        val omitted = register(bff(userScopes = setOf("openid", "user.profile:read"))).findByClientId("web-bff")
+        assertThat(requireNotNull(omitted).scopes).doesNotContainAnyElementsOf(COMMUNITY_USER_SCOPES)
+
+        for (scope in COMMUNITY_USER_SCOPES) {
+            assertThat(OAuthConfiguration.userAudiences[scope]).isEqualTo("community-service")
+            assertThatIllegalArgumentException().isThrownBy {
+                register(bff(userScopes = setOf("openid", scope)).copy(id = "project-b"))
+            }
+        }
+        for (scope in COMMUNITY_USER_SCOPES + "community.space:admin") {
+            assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf(scope))) }
+            for (clientId in ALL_SERVICE_CLIENTS) {
+                assertThatIllegalArgumentException().isThrownBy { register(service(clientId, setOf(scope))) }
+                assertThatIllegalArgumentException().isThrownBy {
+                    register(service(clientId, emptySet()).copy(userScopes = setOf(scope)))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `community access check is defined for community-service but no client can register it`() {
+        val scope = "community.access:check"
+        assertThat(OAuthConfiguration.unassignedServiceScopes)
+            .containsExactlyInAnyOrderEntriesOf(mapOf(scope to "community-service"))
+        assertThat(OAuthConfiguration.userAudiences).doesNotContainKey(scope)
+        assertThat(AdministratorScopes.audiences).doesNotContainKey(scope)
+
+        assertThatIllegalArgumentException().isThrownBy { register(bff(userScopes = setOf("openid", "community.space:read", scope))) }
+        assertThatIllegalArgumentException().isThrownBy { register(bff(serviceScopes = setOf("auth.account:register", scope))) }
+        for (clientId in ALL_SERVICE_CLIENTS + "project-b") {
+            assertThatIllegalArgumentException().isThrownBy { register(service(clientId, setOf(scope))) }
+            assertThatIllegalArgumentException().isThrownBy {
+                register(service(clientId, emptySet()).copy(userScopes = setOf(scope)))
+            }
+        }
+        assertThatIllegalArgumentException().isThrownBy {
+            register(service("svc-community", setOf("social.relationship.internal:read", scope)))
+        }
+    }
+
+    @Test
     fun `unregistered Wave 2 and Wave 3 scopes cannot be registered for any client`() {
         val unregistered =
             setOf(
@@ -309,9 +355,8 @@ class ResourceScopeCatalogTest {
                 "asset.wallet:issue",
                 "asset.wallet:debit",
                 "asset.wallet:read",
-                "community.space:read",
-                "community.space:write",
-                "community.space:admin",
+                "community.membership:read",
+                "community.opening:system",
                 "ai.info-desk:admin",
             )
         for (scope in unregistered) {
@@ -362,6 +407,7 @@ class ResourceScopeCatalogTest {
                 "ai.agent:admin",
                 "ai.kill-switch:approve",
                 "ai.kill-switch:release",
+                "community.space:admin",
             )
 
         /** Defined in the E1 contract but awaiting a decision; social.group:* and social.membership:read stay held. */
@@ -371,6 +417,7 @@ class ResourceScopeCatalogTest {
         val AI_GATEWAY_SCOPES = setOf("ai.task:read")
         val INFO_DESK_SCOPES = setOf("ai.info-desk:read", "ai.info-desk.handoff:write")
         val USER_PRIVACY_AND_PUBLIC_SCOPES = setOf("user.profile.public:read", "user.privacy:read", "user.privacy:write")
+        val COMMUNITY_USER_SCOPES = setOf("community.space:read", "community.space:write")
         val ALL_SERVICE_CLIENTS =
             listOf(
                 "svc-auth-service",
