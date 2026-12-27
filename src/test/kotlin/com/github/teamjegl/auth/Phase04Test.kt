@@ -1100,6 +1100,8 @@ class Phase04Test {
                     (requireNotNull(relationshipClients["svc-activity"]) to mapOf(INTERNAL_RELATIONSHIP_SCOPE to "social-service")),
                 "svc-user" to
                     (requireNotNull(relationshipClients["svc-user"]) to mapOf(INTERNAL_RELATIONSHIP_SCOPE to "social-service")),
+                "svc-community" to
+                    (requireNotNull(relationshipClients["svc-community"]) to mapOf(INTERNAL_RELATIONSHIP_SCOPE to "social-service")),
                 "svc-challenge" to (challengeClientKey to mapOf(BADGE_VERIFY_SCOPE to "reward-service")),
             )
         val extraDisallowed =
@@ -1124,6 +1126,23 @@ class Phase04Test {
             for (disallowed in disallowedScopes) {
                 assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to disallowed), clientId, key))
             }
+        }
+    }
+
+    @Test
+    fun `community cannot expand relationship access or change the target`() {
+        val client = "svc-community"
+        val key = relationshipClients.getValue(client)
+        val scope = INTERNAL_RELATIONSHIP_SCOPE
+        for (extra in listOf("social.relationship:read", "social.relationship:write", BADGE_VERIFY_SCOPE)) {
+            assertInvalidScope(tokenRequest("client_credentials", mapOf("scope" to "$scope $extra"), client, key))
+        }
+        for (target in listOf("audience", "resource")) {
+            val parameters = mapOf("scope" to scope, target to "reward-service")
+            val (status, body) = tokenRequest("client_credentials", parameters, client, key)
+            assertThat(status).isEqualTo(400)
+            assertThat(json.readTree(body).get("error").asText()).isEqualTo("invalid_target")
+            assertThat(json.readTree(body).has("access_token")).isFalse()
         }
     }
 
@@ -1995,7 +2014,8 @@ class Phase04Test {
                 "svc-ai-gateway" to aiGatewayClientKey,
             )
         private val relationshipClients =
-            listOf("svc-content", "svc-activity", "svc-user").associateWith { RSAKeyGenerator(2048).keyID("phase04-$it").generate() }
+            listOf("svc-content", "svc-activity", "svc-user", "svc-community")
+                .associateWith { RSAKeyGenerator(2048).keyID("phase04-$it").generate() }
         private val serviceKeyFile =
             Files.createTempFile("auth-svc-", ".jwk").apply { Files.writeString(this, serviceClientKey.toJSONString()) }
         private val serverPort = java.net.ServerSocket(0).use { it.localPort }

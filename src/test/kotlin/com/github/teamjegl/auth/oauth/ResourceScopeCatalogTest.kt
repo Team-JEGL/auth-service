@@ -162,9 +162,9 @@ class ResourceScopeCatalogTest {
     }
 
     @Test
-    fun `internal relationship scope registration is limited to the content, activity and user service clients`() {
+    fun `internal relationship scope registration is limited to approved service clients`() {
         val scope = "social.relationship.internal:read"
-        for (id in listOf("svc-content", "svc-activity", "svc-user")) {
+        for (id in listOf("svc-content", "svc-activity", "svc-user", "svc-community")) {
             val registered = requireNotNull(register(service(id, setOf(scope))).findByClientId(id))
             assertThat(registered.scopes).containsExactly(scope)
             assertThat(registered.authorizationGrantTypes).containsExactly(AuthorizationGrantType.CLIENT_CREDENTIALS)
@@ -229,6 +229,7 @@ class ResourceScopeCatalogTest {
                 "svc-content",
                 "svc-activity",
                 "svc-user",
+                "svc-community",
                 "project-b",
             )
         for (id in otherClients) {
@@ -379,6 +380,7 @@ class ResourceScopeCatalogTest {
                 "svc-content",
                 "svc-activity",
                 "svc-user",
+                "svc-community",
                 "svc-challenge",
             )
         const val BADGE_VERIFY_SCOPE = "reward.badge:verify"
