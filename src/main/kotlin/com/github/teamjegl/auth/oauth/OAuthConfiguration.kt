@@ -19,6 +19,7 @@ import org.springframework.http.MediaType
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.security.authorization.AuthorizationDecision
 import org.springframework.security.config.Customizer.withDefaults
+import org.springframework.security.config.ObjectPostProcessor
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod
@@ -50,6 +51,7 @@ import org.springframework.security.oauth2.server.authorization.token.OAuth2Toke
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter
 import org.springframework.security.web.context.SecurityContextHolderFilter
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
 import java.net.URI
@@ -221,7 +223,15 @@ class OAuthConfiguration(
                     .anyRequest()
                     .denyAll()
             }.formLogin {
-                it.failureUrl("/login?error").successHandler(mfaHttp::passwordSucceeded).failureHandler(mfaHttp::passwordFailed)
+                // Calling failureHandler here clears the generated page's failure URL.
+                // Install MFA on the password filter after the page has been configured.
+                it.failureUrl("/login?error").successHandler(mfaHttp::passwordSucceeded)
+                it.withObjectPostProcessor(
+                    object : ObjectPostProcessor<UsernamePasswordAuthenticationFilter> {
+                        override fun <O : UsernamePasswordAuthenticationFilter> postProcess(filter: O): O =
+                            filter.apply { setAuthenticationFailureHandler(mfaHttp::passwordFailed) }
+                    },
+                )
             }.build()
 
     @Bean
