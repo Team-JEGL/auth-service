@@ -67,6 +67,10 @@ import org.testcontainers.utility.DockerImageName
 import tools.jackson.databind.json.JsonMapper
 import java.net.InetSocketAddress
 import java.net.URI
+import java.net.URLEncoder
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.Principal
@@ -677,6 +681,131 @@ class Phase04Test {
             .perform(delete(path).header("Authorization", "Bearer $access"))
             .andReturn()
             .response.status
+
+    private class Browser {
+        private val client = HttpClient.newHttpClient()
+        private val base = URI.create("http://127.0.0.1:$serverPort")
+        var session: String? = null
+            private set
+
+        fun request(
+            path: String,
+            vararg fields: Pair<String, String>,
+        ): HttpResponse<String> {
+            val uri = base.resolve(path)
+            require(uri.scheme == base.scheme && uri.authority == base.authority)
+            val builder = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10)).header("Accept", "text/html")
+            if (fields.isNotEmpty()) {
+                val body = fields.joinToString("&") { (key, value) -> "$key=${URLEncoder.encode(value, Charsets.UTF_8)}" }
+                builder.header("Content-Type", "application/x-www-form-urlencoded").POST(HttpRequest.BodyPublishers.ofString(body))
+            }
+            // Relay the Secure cookie only to the loopback test server, which uses plain HTTP.
+            session?.let { builder.header("Cookie", it) }
+            return client.send(builder.build(), HttpResponse.BodyHandlers.ofString()).also { response ->
+                response.headers().allValues("Set-Cookie").firstOrNull { it.startsWith("JSESSIONID=") }?.let {
+                    assertThat(it).contains("Secure", "HttpOnly")
+                    session = it.substringBefore(';')
+                }
+            }
+        }
+    }
+
+    private fun HttpResponse<String>.location(): String {
+        assertThat(statusCode()).isEqualTo(302)
+        return headers().firstValue("Location").orElseThrow()
+    }
+
+    private fun HttpResponse<String>.token(): Pair<String, String> =
+        "_csrf" to requireNotNull(Regex("""name="_csrf"[^>]*value="([^"]+)"""").find(body())).groupValues[1]
+
+    @Test
+    fun `HTTP login pages include CSRF and hide failure details`() {
+        val browser = Browser()
+        for (path in listOf("/login", "/login?error", "/login?logout")) {
+            val page = browser.request(path)
+            assertThat(page.statusCode()).isEqualTo(200)
+            assertThat(page.headers().firstValue("Cache-Control").orElseThrow()).contains("no-store")
+            assertThat(page.body()).contains("name=\"username\"", "name=\"password\"")
+            assertThat(page.body().contains("Invalid credentials")).isEqualTo(path == "/login?error")
+            page.token()
+        }
+    }
+
+    private fun Browser.login(
+        email: String,
+        password: String = PASSWORD,
+        page: String = "/login",
+    ): String = request("/login", request(page).token(), "username" to email, "password" to password).location()
+
+    @Test
+    fun `HTTP failures share one page and retain password lockout`() {
+        val active = createSessionAccount()
+        val inactive = createSessionAccount()
+        jdbc.sql("update account set activated_at = null where email = :email").param("email", inactive).update()
+        val browser = Browser()
+        assertThat(browser.request("/login", "username" to active, "password" to PASSWORD).statusCode()).isEqualTo(403)
+        val error = "/login?error"
+        val expected = browser.request(error)
+        assertThat(expected.statusCode()).isEqualTo(200)
+        val attempts =
+            listOf("missing@example.test" to PASSWORD, inactive to PASSWORD) +
+                List(3) { active to "incorrect" } + (active to PASSWORD)
+        for ((email, password) in attempts) {
+            clearInvocations(encoder)
+            assertThat(browser.login(email, password)).isEqualTo(error)
+            assertThat(checkedHashes().size).isEqualTo(2)
+            val page = browser.request(error)
+            assertThat(page.statusCode()).isEqualTo(200)
+            assertThat(page.body().replace(page.token().second, "")).isEqualTo(expected.body().replace(expected.token().second, ""))
+        }
+    }
+
+    @Test
+    fun `HTTP retry resumes the saved PKCE request and rotates the session`() {
+        val browser = Browser()
+        val email = createSessionAccount()
+        val state = UUID.randomUUID().toString()
+        val challenge =
+            Base64.getUrlEncoder().withoutPadding().encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()),
+            )
+        val path =
+            "/oauth2/authorize?response_type=code&client_id=web-bff&redirect_uri=$REDIRECT" +
+                "&scope=openid%20auth.account:read&state=$state&code_challenge=$challenge&code_challenge_method=S256"
+        assertThat(URI.create(browser.request(path).location()).path).isEqualTo("/login")
+        val error = browser.login(email, "incorrect")
+        assertThat(error).isEqualTo("/login?error")
+        val before = browser.session
+        val resume = browser.login(email, page = error)
+        assertThat(browser.session).isNotEqualTo(before)
+        assertThat(resume).doesNotContain(email, PASSWORD)
+        val callback = browser.request(resume).location()
+        assertThat(callback).startsWith("$REDIRECT?")
+        val params = UriComponentsBuilder.fromUriString(callback).build().queryParams
+        assertThat(params.getFirst("state")).isEqualTo(state)
+        exchangeCode(requireNotNull(params.getFirst("code")))
+        val logout = browser.request("/logout", browser.request("/login").token()).location()
+        assertThat(browser.request(logout).statusCode()).isEqualTo(200)
+    }
+
+    @Test
+    fun `HTTP administrator challenge handles expired sessions and invalid then valid codes`() {
+        val browser = Browser()
+        val path = browser.login(createAdministrator())
+        assertThat(path).isEqualTo("/login/mfa")
+        val fresh = Browser()
+        val expired = fresh.request(path).location()
+        assertThat(expired).isEqualTo("/login")
+        assertThat(fresh.request(expired).statusCode()).isEqualTo(200)
+        val page = browser.request(path)
+        val seed = requireNotNull(Regex("""<code>([A-Z2-7]+)</code>""").find(page.body())).groupValues[1]
+        val failed = browser.request(path, page.token(), "action" to "verify", "code" to "invalid")
+        assertThat(failed.statusCode()).isEqualTo(401)
+        val code = totp(seed, Instant.now().epochSecond / 30)
+        val before = browser.session
+        assertThat(browser.request(path, failed.token(), "action" to "verify", "code" to code).statusCode()).isEqualTo(200)
+        assertThat(browser.session).isNotEqualTo(before)
+    }
 
     private fun createSessionAccount(): String {
         val email = "session-${UUID.randomUUID()}@example.test"
