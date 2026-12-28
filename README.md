@@ -2,6 +2,13 @@
 
 Phase 04 공통 플랫폼 인증 서비스입니다. Java 25, PostgreSQL, Kafka가 필요합니다. 빌드와 검증은 `./gradlew check koverVerify`로 실행합니다. 통합 테스트는 Testcontainers와 로컬 HTTP 모의 서버를 사용합니다.
 
+## 릴리스
+
+- main에 있는 커밋에 `vX.Y.Z` 태그를 push하면 `release.yml`이 기존 CI를 다시 실행하고, 통과한 실행 JAR을 GitHub Release에 올립니다. 형식이 다르거나 main에 없는 커밋의 태그, 이미 릴리스(초안 포함)가 있는 태그는 실패하며 덮어쓰지 않습니다.
+- 올리는 파일은 `auth-service.jar`, `auth-service.jar.sha256`, 버전·커밋 SHA·SHA-256을 기록한 `auth-service.release.json`입니다. 받은 디렉터리에서 `sha256sum --check --strict auth-service.jar.sha256`으로 확인합니다.
+- PR의 CI는 같은 파일을 만들어 검사하고 workflow artifact `release-auth-service`로 3일간 보관합니다. 릴리스는 만들지 않습니다.
+- 저장소와 릴리스는 공개입니다. `scripts/release-package.sh`는 JAR의 리소스가 커밋된 `src/main/resources`와 다르거나 예상하지 않은 파일이 있으면 실패합니다.
+
 ## 실행 설정
 
 - `spring.datasource.*`, `spring.kafka.bootstrap-servers`로 외부 저장소를 연결합니다. Flyway가 PostgreSQL 스키마를 관리합니다. Kafka에 `auth.account.events` 토픽을 준비합니다.
