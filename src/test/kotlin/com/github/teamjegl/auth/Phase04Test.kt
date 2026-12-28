@@ -1,5 +1,7 @@
 package com.github.teamjegl.auth
 
+import com.github.teamjegl.auth.account.AccountLogin
+import com.github.teamjegl.auth.account.AccountPolicy
 import com.github.teamjegl.auth.account.AdministratorMfa
 import com.github.teamjegl.auth.account.LoginDetails
 import com.github.teamjegl.auth.account.MfaAction
@@ -36,6 +38,8 @@ import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.mock.web.MockHttpSession
+import org.springframework.security.authentication.BadCredentialsException
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
 import org.springframework.security.core.Authentication
 import org.springframework.security.core.authority.FactorGrantedAuthority
 import org.springframework.security.core.context.SecurityContext
@@ -75,6 +79,7 @@ import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.Principal
 import java.security.SecureRandom
+import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -738,6 +743,74 @@ class Phase04Test {
     ): String = request("/login", request(page).token(), "username" to email, "password" to password).location()
 
     @Test
+    fun `one password failure counts once`() {
+        val email = createSessionAccount()
+        assertThat(Browser().login(email, "incorrect")).isEqualTo("/login?error")
+        assertThat(passwordFailures(email)).isEqualTo(1)
+    }
+
+    @Test
+    fun `five failures lock for fifteen minutes and success after four resets the count`() {
+        val email = createSessionAccount()
+        val policy = context.getBean(AccountPolicy::class.java).copy(maximumFailures = 5, lockDuration = Duration.ofMinutes(15))
+        val now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
+        val provider = AccountLogin(jdbc, transaction, encoder, policy, Clock.fixed(now, java.time.ZoneOffset.UTC), administratorMfa)
+
+        fun attempt(password: String) = provider.authenticate(UsernamePasswordAuthenticationToken.unauthenticated(email, password))
+
+        fun fail(count: Int) {
+            repeat(count) {
+                assertThatThrownBy { attempt("incorrect") }.isInstanceOf(BadCredentialsException::class.java)
+                assertThat(passwordFailures(email)).isEqualTo(it + 1)
+            }
+        }
+
+        fail(4)
+        assertThat(attempt(PASSWORD).isAuthenticated).isTrue()
+        assertThat(passwordFailures(email)).isZero()
+        fail(5)
+        val until =
+            jdbc
+                .sql("select locked_until from account where email = :email")
+                .param("email", email)
+                .query(OffsetDateTime::class.java)
+                .single()
+        assertThat(until.toInstant()).isEqualTo(now.plus(policy.lockDuration))
+        assertThatThrownBy { attempt(PASSWORD) }.isInstanceOf(BadCredentialsException::class.java)
+        assertThat(passwordFailures(email)).isEqualTo(5)
+    }
+
+    @Test
+    fun `concurrent password failures reach the configured three attempt limit`() {
+        val email = createSessionAccount()
+        assertThat(Browser().login(email, "incorrect")).isEqualTo("/login?error")
+        val start = CyclicBarrier(2)
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val results =
+                List(2) {
+                    workers.submit<String> {
+                        start.await(10, TimeUnit.SECONDS)
+                        Browser().login(email, "incorrect")
+                    }
+                }
+            assertThat(results.map { it.get(10, TimeUnit.SECONDS) }).containsExactly("/login?error", "/login?error")
+        } finally {
+            workers.shutdownNow()
+        }
+        assertThat(passwordFailures(email)).isEqualTo(3)
+        assertThat(Browser().login(email)).isEqualTo("/login?error")
+        assertThat(passwordFailures(email)).isEqualTo(3)
+    }
+
+    private fun passwordFailures(email: String): Int =
+        jdbc
+            .sql("select failures from account where email = :email")
+            .param("email", email)
+            .query(Int::class.javaObjectType)
+            .single()
+
+    @Test
     fun `HTTP failures share one page and retain password lockout`() {
         val active = createSessionAccount()
         val inactive = createSessionAccount()
@@ -753,7 +826,8 @@ class Phase04Test {
         for ((email, password) in attempts) {
             clearInvocations(encoder)
             assertThat(browser.login(email, password)).isEqualTo(error)
-            assertThat(checkedHashes().size).isEqualTo(2)
+            // Each rejected request must perform exactly one real or dummy password check.
+            assertThat(checkedHashes()).hasSize(1)
             val page = browser.request(error)
             assertThat(page.statusCode()).isEqualTo(200)
             assertThat(page.body().replace(page.token().second, "")).isEqualTo(expected.body().replace(expected.token().second, ""))
