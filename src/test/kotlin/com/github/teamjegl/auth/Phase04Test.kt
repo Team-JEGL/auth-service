@@ -2222,7 +2222,7 @@ class Phase04Test {
                 .associateWith { RSAKeyGenerator(2048).keyID("phase04-$it").generate() }
         private val serviceKeyFile =
             Files.createTempFile("auth-svc-", ".jwk").apply { Files.writeString(this, serviceClientKey.toJSONString()) }
-        private val serverPort = java.net.ServerSocket(0).use { it.localPort }
+        private var serverPort = 0
         private val unauthorizedMail =
             java.util.concurrent.atomic
                 .AtomicInteger()
@@ -2300,6 +2300,8 @@ class Phase04Test {
             postgres.start()
             kafka.start()
             stub.start()
+            // Select the port after Docker and the stub have bound their host ports.
+            serverPort = java.net.ServerSocket(0).use { it.localPort }
             mapOf(
                 "spring.datasource.url" to postgres.jdbcUrl,
                 "spring.datasource.username" to postgres.username,
