@@ -1,6 +1,5 @@
 package com.github.teamjegl.auth.oauth
 
-import com.github.teamjegl.auth.account.AccountLogin
 import com.github.teamjegl.auth.account.AdministratorMfaHttp
 import com.github.teamjegl.auth.account.LoginDetails
 import com.nimbusds.jose.JWSAlgorithm
@@ -211,11 +210,10 @@ class OAuthConfiguration(
     @Order(3)
     internal fun login(
         http: HttpSecurity,
-        provider: AccountLogin,
         mfaHttp: AdministratorMfaHttp,
     ): SecurityFilterChain =
         http
-            .authenticationProvider(provider)
+            // AccountLogin is already registered on the parent manager. A local registration retries failures.
             .authorizeHttpRequests {
                 it
                     .requestMatchers("/login", "/login/mfa", "/error")
