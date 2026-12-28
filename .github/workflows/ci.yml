@@ -30,6 +30,8 @@ jobs:
           java-version: '25'
       - name: Build, test and verify coverage
         run: ./gradlew --no-daemon --continue build
+      - name: Test the release scripts
+        run: bash scripts/release-test.sh
       - name: Package and hash the JAR without publishing
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}

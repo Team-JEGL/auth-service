@@ -79,14 +79,27 @@ jobs:
             '. == {service: $service, version: $version, commit: $commit, sha256: $sha256}' \
             "$SERVICE.release.json" >/dev/null || fail 'The build does not match the tag'
 
-          tagged=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
-          [[ $tagged == "$COMMIT" ]] || fail 'The tag moved during the build'
+          # The peeled line of an annotated tag comes last. A missing tag is an error.
+          check_tag() {
+            local refs
+            refs=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GH_REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}") ||
+              fail "Could not read the tag $1"
+            [[ $(tail -n 1 <<<"$refs" | cut -f 1) == "$COMMIT" ]] || fail "The tag does not point to the built commit $1"
+          }
           # Drafts count too: an interrupted upload has to be looked at by a person.
           existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
-          if grep -Fxq -- "$TAG" <<<"$existing"; then fail 'A release for this tag already exists'; fi
+          status=0
+          grep -Fxq -- "$TAG" <<<"$existing" || status=$?
+          [[ $status != 0 ]] || fail 'A release for this tag already exists'
+          [[ $status == 1 ]] || fail 'Could not check the existing releases'
 
           # shellcheck disable=SC2016 # the backticks are Markdown
           printf -- '- Version: `%s`\n- Commit: `%s`\n- SHA-256 (`%s.jar`): `%s`\n' \
             "${TAG#v}" "$COMMIT" "$SERVICE" "$digest" >"$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --verify-tag --title "$SERVICE $TAG" \
+          check_tag 'before the draft'
+          gh release create "$TAG" --draft --verify-tag --title "$SERVICE $TAG" \
             --notes-file "$RUNNER_TEMP/notes.md" "${files[@]}"
+          # The tag can still move between a check and the next call. Tag protection closes that gap.
+          check_tag 'before publishing; the draft is left for a person to delete'
+          gh release edit "$TAG" --draft=false --verify-tag
+          check_tag 'after publishing; the release is public and a person must review it'

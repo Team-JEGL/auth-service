@@ -11,6 +11,14 @@ tag=${RELEASE_TAG:-}
 
 fail() { printf 'release-package: %s\n' "$1" >&2; exit 1; }
 
+# Status 1 means no match. Anything higher is an error and must not pass as "no match".
+search() {
+  local status=0
+  grep "$@" || status=$?
+  ((status <= 1)) || fail "grep failed with status $status"
+  return "$status"
+}
+
 jars=()
 for jar in build/libs/*.jar; do
   [[ $jar == *-plain.jar ]] || jars+=("$jar")
@@ -24,11 +32,11 @@ unzip -p "$jar" META-INF/MANIFEST.MF >"$work/manifest"
 grep -q '^Start-Class: ' "$work/manifest" || fail 'not an executable Spring Boot JAR'
 
 unzip -Z1 "$jar" >"$work/entries"
-grep -vE '/$|^META-INF/(MANIFEST\.MF|BOOT\.SF|services/java\.nio\.file\.spi\.FileSystemProvider)$|^org/springframework/boot/loader/.+\.class$|^BOOT-INF/((classpath|layers)\.idx|lib/[^/]+\.jar|classes/.+)$' \
-  "$work/entries" >"$work/unexpected" || true
+search -vE '/$|^META-INF/(MANIFEST\.MF|BOOT\.SF|services/java\.nio\.file\.spi\.FileSystemProvider)$|^org/springframework/boot/loader/.+\.class$|^BOOT-INF/((classpath|layers)\.idx|lib/[^/]+\.jar|classes/.+)$' \
+  "$work/entries" >"$work/unexpected" || [[ $? == 1 ]]
 [[ ! -s $work/unexpected ]] || { cat "$work/unexpected" >&2; fail 'unexpected JAR entries'; }
 # Spring Boot adds this empty marker when a nested library is signed.
-if grep -Fxq META-INF/BOOT.SF "$work/entries"; then
+if search -Fxq META-INF/BOOT.SF "$work/entries"; then
   unzip -p "$jar" META-INF/BOOT.SF >"$work/marker"
   [[ ! -s $work/marker ]] || fail 'META-INF/BOOT.SF is not empty'
 fi
@@ -45,7 +53,8 @@ while IFS= read -r file; do
 done <"$work/packaged"
 
 mkdir -p -- "$out"
-[[ -z $(ls -A -- "$out") ]] || fail 'the output directory is not empty'
+present=$(ls -A -- "$out")
+[[ -z $present ]] || fail 'the output directory is not empty'
 cp -- "$jar" "$out/$service.jar"
 cd -- "$out"
 sha256sum -- "$service.jar" >"$service.jar.sha256"
