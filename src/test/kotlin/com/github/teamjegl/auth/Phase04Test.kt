@@ -738,6 +738,20 @@ class Phase04Test {
     ): String = request("/login", request(page).token(), "username" to email, "password" to password).location()
 
     @Test
+    fun `one password failure counts once`() {
+        val email = createSessionAccount()
+        assertThat(Browser().login(email, "incorrect")).isEqualTo("/login?error")
+        assertThat(passwordFailures(email)).isEqualTo(1)
+    }
+
+    private fun passwordFailures(email: String): Int =
+        jdbc
+            .sql("select failures from account where email = :email")
+            .param("email", email)
+            .query(Int::class.javaObjectType)
+            .single()
+
+    @Test
     fun `HTTP failures share one page and retain password lockout`() {
         val active = createSessionAccount()
         val inactive = createSessionAccount()
