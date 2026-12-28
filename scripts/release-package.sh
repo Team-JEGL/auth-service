@@ -24,9 +24,14 @@ unzip -p "$jar" META-INF/MANIFEST.MF >"$work/manifest"
 grep -q '^Start-Class: ' "$work/manifest" || fail 'not an executable Spring Boot JAR'
 
 unzip -Z1 "$jar" >"$work/entries"
-grep -vE '/$|^META-INF/(MANIFEST\.MF|services/java\.nio\.file\.spi\.FileSystemProvider)$|^org/springframework/boot/loader/.+\.class$|^BOOT-INF/((classpath|layers)\.idx|lib/[^/]+\.jar|classes/.+)$' \
+grep -vE '/$|^META-INF/(MANIFEST\.MF|BOOT\.SF|services/java\.nio\.file\.spi\.FileSystemProvider)$|^org/springframework/boot/loader/.+\.class$|^BOOT-INF/((classpath|layers)\.idx|lib/[^/]+\.jar|classes/.+)$' \
   "$work/entries" >"$work/unexpected" || true
 [[ ! -s $work/unexpected ]] || { cat "$work/unexpected" >&2; fail 'unexpected JAR entries'; }
+# Spring Boot adds this empty marker when a nested library is signed.
+if grep -Fxq META-INF/BOOT.SF "$work/entries"; then
+  unzip -p "$jar" META-INF/BOOT.SF >"$work/marker"
+  [[ ! -s $work/marker ]] || fail 'META-INF/BOOT.SF is not empty'
+fi
 
 # Resources must be the committed files, byte for byte. File names only are printed.
 unzip -q "$jar" 'BOOT-INF/classes/*' -d "$work"
